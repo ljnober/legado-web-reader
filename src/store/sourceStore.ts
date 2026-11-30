@@ -57,6 +57,7 @@ interface FetchViaProxiesLike {
     ok: boolean;
     status: number;
     text: string;
+    attempts?: { ok: boolean; error?: string }[];
     error?: { message?: string };
   }>;
 }
@@ -107,12 +108,21 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
       if (!fetchViaProxies) {
         return [{ ok: false, error: { kind: 'proxy', message: '网络层（包A）未就绪', url } }];
       }
-      const res = await fetchViaProxies(url, { noCache: true });
+      // 书源合集常见 5~20MB+（如 legado 精品合集），给足下载时间；
+      // 直连成功通常几秒内完成，超时仅在慢网络大文件场景兜底
+      const res = await fetchViaProxies(url, { noCache: true, timeoutMs: 120_000 });
       if (!res.ok) {
+        const detail = res.error?.message ?? String(res.status);
+        const hint =
+          /超时|abort|Abort|timeout/i.test(detail)
+            ? '（网络较慢或文件过大超时，建议改用「本地文件」导入：先下载 JSON 到手机再选文件导入）'
+            : res.attempts && res.attempts.length > 1
+              ? '（已尝试直连与代理均失败，建议下载后用「本地文件」导入）'
+              : '';
         return [
           {
             ok: false,
-            error: { kind: 'proxy', message: `拉取失败: ${res.error?.message ?? res.status}`, url },
+            error: { kind: 'proxy', message: `拉取失败: ${detail}${hint}`, url },
           },
         ];
       }

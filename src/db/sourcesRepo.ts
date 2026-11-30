@@ -2,11 +2,46 @@
 // 主存储：localStorage `lw:sources` 单 key JSON 数组（冻结决策 §2.2-2）。
 // 写路径：双写（localStorage + IndexedDB）；读路径：localStorage 失败回退 IndexedDB。
 
-import { logger, lsGetJSON, lsSetJSON, mkError, toAppError } from '@/types';
+import { LS_PREFIX, logger, lsGetJSON, lsSetJSON, mkError, toAppError } from '@/types';
 import type { AppError, BookSource } from '@/types';
 import { getAllSources, putSources } from '@/db/dao';
 
 export const SOURCES_LS_KEY = 'sources';
+
+/**
+ * LS 写失败标记：一旦 localStorage 配额溢出（大书源合集常见，>5MB），
+ * 后续读取跳过 LS（避免读到旧的小数据集覆盖新数据），以 IndexedDB 为主存储。
+ * 会话级标记 + LS 哨兵持久化（跨会话生效）。
+ */
+let lsOverflow = false;
+
+function markLsOverflow(): void {
+  lsOverflow = true;
+  try {
+    localStorage.setItem(LS_PREFIX + 'sources_overflow', '1');
+  } catch {
+    /* 哨兵也写不进就算了，会话内标记仍有效 */
+  }
+}
+
+function isLsOverflow(): boolean {
+  if (lsOverflow) return true;
+  try {
+    return localStorage.getItem(LS_PREFIX + 'sources_overflow') === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** 测试/降级恢复用：清除溢出标记（调用方需确保 LS 已可写） */
+export function clearLsOverflow(): void {
+  lsOverflow = false;
+  try {
+    localStorage.removeItem(LS_PREFIX + 'sources_overflow');
+  } catch {
+    /* ignore */
+  }
+}
 
 /** localStorage 读失败的 AppError（供上层判别回退路径） */
 export function isLsError(e: unknown): boolean {
@@ -15,9 +50,11 @@ export function isLsError(e: unknown): boolean {
 
 /**
  * 从 localStorage 读全部书源（主存储）。
- * localStorage 不可用/JSON 损坏 → 返回 null，调用方走 IndexedDB 回退。
+ * 返回 null 的情形：溢出标记生效（跳过 LS 防旧数据覆盖新数据）、不可用、JSON 损坏
+ * ——调用方走 IndexedDB 回退。
  */
 export function readSourcesFromLS(): BookSource[] | null {
+  if (isLsOverflow()) return null;
   try {
     const arr = lsGetJSON<unknown[]>(SOURCES_LS_KEY, []);
     if (!Array.isArray(arr)) return null;
@@ -31,9 +68,11 @@ export function readSourcesFromLS(): BookSource[] | null {
   }
 }
 
-/** localStorage 写（静默失败由 lsSetJSON 兜底；不抛异常） */
-export function writeSourcesToLS(sources: BookSource[]): void {
-  lsSetJSON(SOURCES_LS_KEY, sources);
+/** localStorage 写（返回是否成功；失败即配额满/隐私模式，标记溢出切 IDB 主存储） */
+export function writeSourcesToLS(sources: BookSource[]): boolean {
+  const ok = lsSetJSON(SOURCES_LS_KEY, sources);
+  if (!ok) markLsOverflow();
+  return ok;
 }
 
 /**
@@ -41,7 +80,7 @@ export function writeSourcesToLS(sources: BookSource[]): void {
  * 仅当两边有差异时才写 IndexedDB，减少无关写放大。
  */
 export async function syncSources(sources: BookSource[]): Promise<void> {
-  writeSourcesToLS(sources);
+  writeSourcesToLS(sources); // 失败已标记溢出；IDB 互备写照常执行（此时为主存储）
   try {
     const idb = await getAllSources();
     if (!sourcesEqual(idb, sources)) {
@@ -65,10 +104,15 @@ export async function loadSources(): Promise<{ sources: BookSource[]; fromIdb: b
       // LS 为空数组：可能是首启，也可能 LS 被清而 IDB 尚存 —— 回退查一次 IDB
       const idb = await getAllSources();
       if (idb.length > 0) {
-        writeSourcesToLS(idb); // 修复主存储
+        writeSourcesToLS(idb); // 修复主存储（失败则标记溢出，之后以 IDB 为主）
         return { sources: idb, fromIdb: true };
       }
       return { sources: [], fromIdb: false };
+    }
+    if (isLsOverflow()) {
+      // LS 溢出模式：直接以 IndexedDB 为主存储
+      const idb = await getAllSources().catch(() => [] as BookSource[]);
+      return { sources: idb, fromIdb: true };
     }
     throw mkError('storage', 'localStorage sources 数据损坏');
   } catch (e) {

@@ -35,11 +35,13 @@ export function lsGet(key: string, fallback: string): string {
   }
 }
 
-export function lsSet(key: string, value: string): void {
+/** 写入成功返回 true；配额满/隐私模式返回 false（不抛异常，调用方可据此降级） */
+export function lsSet(key: string, value: string): boolean {
   try {
     localStorage.setItem(LS_PREFIX + key, value);
+    return true;
   } catch {
-    /* 配额满或隐私模式：静默 */
+    return false;
   }
 }
 
@@ -53,8 +55,8 @@ export function lsGetJSON<T>(key: string, fallback: T): T {
   }
 }
 
-export function lsSetJSON<T>(key: string, value: T): void {
-  lsSet(key, JSON.stringify(value));
+export function lsSetJSON<T>(key: string, value: T): boolean {
+  return lsSet(key, JSON.stringify(value));
 }
 
 /** 全局日志约定：window.__LW_DEBUG 为 true 时输出 */

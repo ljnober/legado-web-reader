@@ -115,14 +115,25 @@ function normalizeSource(item: unknown): BookSource | null {
   if (typeof url !== 'string' || !url) return null;
   const KNOWN = new Set([
     'bookSourceUrl', 'bookSourceName', 'bookSourceGroup', 'bookSourceComment',
-    'customOrder', 'enabled', 'enabledExplore', 'headerMap', 'loginUrl',
+    'customOrder', 'enabled', 'enabledExplore', 'headerMap', 'header', 'loginUrl',
     'searchUrl', 'exploreUrl', 'rule',
+    // 旧版 legado（3.0 早期）扁平规则字段：归一化进 rule.*，不进 extra
+    'ruleSearch', 'ruleBookInfo', 'ruleToc', 'ruleContent',
   ]);
   const extra: Record<string, unknown> = {};
   for (const k of Object.keys(o)) {
     if (!KNOWN.has(k)) extra[k] = o[k];
   }
-  const rule = o['rule'];
+  // rule 兼容：新版嵌套 {rule:{search,...}} 与旧版扁平 {ruleSearch,...} 双形态
+  const rawRule = o['rule'] && typeof o['rule'] === 'object' ? (o['rule'] as Record<string, unknown>) : undefined;
+  const rule: BookSource['rule'] = {
+    search: (rawRule?.['search'] ?? o['ruleSearch']) as BookSource['rule'] extends { search?: infer R } ? R : never,
+    bookInfo: (rawRule?.['bookInfo'] ?? o['ruleBookInfo']) as BookSource['rule'] extends { bookInfo?: infer R } ? R : never,
+    toc: (rawRule?.['toc'] ?? o['ruleToc']) as BookSource['rule'] extends { toc?: infer R } ? R : never,
+    content: (rawRule?.['content'] ?? o['ruleContent']) as BookSource['rule'] extends { content?: infer R } ? R : never,
+  };
+  // header 兼容：legado 常见字符串 "UA|Referer: xxx" / JSON 对象字符串 → headerMap
+  const headerMap = isStrMap(o['headerMap']) ? o['headerMap'] : parseHeaderString(o['header']);
   return {
     bookSourceUrl: url,
     bookSourceName: typeof o['bookSourceName'] === 'string' ? o['bookSourceName'] : url,
@@ -131,13 +142,45 @@ function normalizeSource(item: unknown): BookSource | null {
     customOrder: typeof o['customOrder'] === 'number' ? o['customOrder'] : Number.NaN, // 无效值由调用方重排
     enabled: o['enabled'] !== false,
     enabledExplore: o['enabledExplore'] === true,
-    headerMap: isStrMap(o['headerMap']) ? o['headerMap'] : undefined,
+    headerMap,
     loginUrl: typeof o['loginUrl'] === 'string' ? o['loginUrl'] : undefined,
     searchUrl: typeof o['searchUrl'] === 'string' ? o['searchUrl'] : undefined,
     exploreUrl: typeof o['exploreUrl'] === 'string' ? o['exploreUrl'] : undefined,
-    rule: rule && typeof rule === 'object' ? (rule as BookSource['rule']) : undefined,
+    rule: rule.search || rule.bookInfo || rule.toc || rule.content ? rule : undefined,
     extra: Object.keys(extra).length > 0 ? extra : undefined,
   };
+}
+
+/**
+ * legado header 字符串 → headerMap。
+ * 形态1：JSON 对象字符串 '{"User-Agent":"..."}'；
+ * 形态2：legado 特有的 "KEY1: value1\nKEY2: value2" / "KEY1|value1" 简易格式。
+ */
+function parseHeaderString(v: unknown): Record<string, string> | undefined {
+  if (typeof v !== 'string' || !v.trim()) return undefined;
+  const t = v.trim();
+  if (t.startsWith('{')) {
+    try {
+      const obj = JSON.parse(t) as unknown;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const entries = Object.entries(obj as Record<string, unknown>).filter(
+          (x): x is [string, string] => typeof x[1] === 'string',
+        );
+        return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+      }
+    } catch {
+      /* 落到行解析 */
+    }
+  }
+  const map: Record<string, string> = {};
+  for (const line of t.split(/\r?\n|(?<!\\)\|/)) {
+    const idx = line.indexOf(':') >= 0 ? line.indexOf(':') : line.indexOf('：');
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (k) map[k] = val;
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
 }
 
 function isStrMap(v: unknown): v is Record<string, string> {

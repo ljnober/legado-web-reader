@@ -23,7 +23,9 @@ import type { SourceImportResult } from '@/types';
 
 type TabKey = 'url' | 'text' | 'file';
 
-const HELPER = '支持 legado 书源 JSON：单个对象、数组、或多个对象拼接；URL 需直链（http/https）。';
+const HELPER =
+  '支持 legado 书源 JSON：单个对象、数组、或多个对象拼接；URL 需直链（http/https）。' +
+  '大体积书源合集（几 MB 以上）建议先下载到本地再用「本地文件」导入，更快更稳。';
 
 /** 把导入结果汇总成简短文案 */
 function summarize(results: SourceImportResult[]): { okCount: number; failCount: number; firstError: string } {
