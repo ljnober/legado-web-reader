@@ -98,10 +98,21 @@ export function BookGridCard({ book }: { book: BookCardData }) {
       <Typography variant="body2" noWrap fontWeight={600} sx={{ maxWidth: 96 }}>
         {book.name}
       </Typography>
-      {book.subtitle && (
-        <Typography variant="caption" noWrap color="text.secondary" sx={{ maxWidth: 96 }}>
-          {book.subtitle}
+      {book.progressText ? (
+        <Typography
+          variant="caption"
+          color="primary"
+          noWrap
+          sx={{ maxWidth: 96, display: 'block' }}
+        >
+          {book.progressText}
         </Typography>
+      ) : (
+        book.subtitle && (
+          <Typography variant="caption" noWrap color="text.secondary" sx={{ maxWidth: 96 }}>
+            {book.subtitle}
+          </Typography>
+        )
       )}
     </Box>
   );

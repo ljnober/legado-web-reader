@@ -240,6 +240,10 @@ export default function ReaderPage() {
                 chapterIndex={chapterIndex}
                 pagePadding={16}
                 clickMode={read.pageMode === 'click'}
+                onBoundary={(dir) => {
+                  if (dir === 'next') void nextChapter();
+                  else void prevChapter();
+                }}
                 {...pagerProps}
               />
             )}

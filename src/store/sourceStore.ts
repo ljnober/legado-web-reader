@@ -70,6 +70,26 @@ async function loadFetchViaProxies(): Promise<FetchViaProxiesLike | null> {
   }
 }
 
+/** hydrate 完成信号：hydrate() 是异步的，导入/删除需等它完成再操作内存 state */
+let hydrateDone: Promise<void> = Promise.resolve();
+
+/** 取当前全部书源：内存 state 为最新（UI 变更），并补上 IDB 中内存尚未 hydrate 到的条目。
+ * 修复场景：hydrate 是异步的，用户启动后立刻导入新源时内存 state 为空，
+ * 直接用内存做 merge 会把 IDB 里的旧书源整体丢弃。 */
+async function currentAllSources(): Promise<BookSource[]> {
+  await hydrateDone;
+  const mem = useSourceStore.getState().sources;
+  try {
+    const { sources } = await loadSources();
+    const byUrl = new Map<string, BookSource>();
+    for (const s of sources) byUrl.set(s.bookSourceUrl, s);
+    for (const s of mem) byUrl.set(s.bookSourceUrl, s); // 内存覆盖 IDB（内存含最新 UI 变更）
+    return [...byUrl.values()];
+  } catch {
+    return mem;
+  }
+}
+
 export const useSourceStore = create<SourceState>()((set, get) => ({
   sources: [],
   importing: false,
@@ -77,7 +97,7 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
 
   /** 启动时恢复：从 IndexedDB 读瘦身后书源到内存 */
   hydrate: () => {
-    void (async () => {
+    hydrateDone = (async () => {
       try {
         const { sources, error } = await loadSources();
         if (error) logger.warn('hydrate: IndexedDB 读取失败:', error);
@@ -133,10 +153,10 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
   },
 
   /** 文本导入：单对象 / 数组 / 多对象裸拼接 JSON fix */
-  importFromText: (text: string) => {
+  importFromText: async (text: string) => {
     set({ importing: true });
     try {
-      const { results, sources } = importFromTextInternal(text, get().sources);
+      const { results, sources } = importFromTextInternal(text, await currentAllSources());
       set({ sources, lastImportResult: summarize(results), importing: false });
       if (results.some((r) => r.ok)) void syncSources(sources);
       return results;
@@ -151,7 +171,7 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
     set({ importing: true });
     try {
       const text = await file.text();
-      const { results, sources } = importFromTextInternal(text, get().sources);
+      const { results, sources } = importFromTextInternal(text, await currentAllSources());
       set({ sources, lastImportResult: summarize(results), importing: false });
       if (results.some((r) => r.ok)) void syncSources(sources);
       return results;
@@ -171,11 +191,12 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
     void syncSources(clean);
   },
 
-  /** 删除：立即持久化 */
-  removeSource: (bookSourceUrl) => {
-    const clean = sorted(get().sources.filter((s) => s.bookSourceUrl !== bookSourceUrl));
+  /** 删除：立即持久化（等 hydrate 完成，避免内存未就绪时全量写抹掉其他源） */
+  removeSource: async (bookSourceUrl) => {
+    const all = await currentAllSources();
+    const clean = sorted(all.filter((s) => s.bookSourceUrl !== bookSourceUrl));
     set({ sources: clean });
-    void removeSourcePersisted(bookSourceUrl);
+    await removeSourcePersisted(bookSourceUrl);
     void syncSources(clean);
   },
 

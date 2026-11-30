@@ -24,10 +24,12 @@ export interface SourceState {
   /** 持久化到 localStorage 并写入 state */
   persist: () => void;
   importFromUrl: (url: string) => Promise<SourceImportResult[]>;
-  importFromText: (text: string) => SourceImportResult[];
+  /** 文本导入：等待 hydrate 完成（避免内存未就绪时丢弃 IDB 旧源）→ Promise */
+  importFromText: (text: string) => Promise<SourceImportResult[]>;
   importFromFile: (file: File) => Promise<SourceImportResult[]>;
   toggleEnabled: (bookSourceUrl: string, enabled: boolean) => void;
-  removeSource: (bookSourceUrl: string) => void;
+  /** 删除：等待 hydrate 完成 → Promise */
+  removeSource: (bookSourceUrl: string) => Promise<void>;
   reorder: (from: number, to: number) => void;
   getEnabledSources: () => BookSource[];
   getSource: (bookSourceUrl: string) => BookSource | undefined;

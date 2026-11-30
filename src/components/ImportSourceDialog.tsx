@@ -88,7 +88,7 @@ export default function ImportSourceDialog({ open, onClose }: { open: boolean; o
           setBusy(false);
           return;
         }
-        finish(importFromText(text));
+        finish(await importFromText(text));
       } else {
         const f = fileRef.current?.files?.[0];
         if (!f) {

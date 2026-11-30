@@ -3,7 +3,7 @@ import { analyzeRule, resolveRelativeUrl } from '@/engine';
 import type { BookInfoInput } from '@/engine/types';
 import { fetchViaProxies } from '@/net/http';
 import type { BookInfo, BookSource } from '@/types';
-import { lsGetJSON, makeBookKey } from '@/types';
+import { makeBookKey } from '@/types';
 
 /**
  * 从源拉取书籍详情。
@@ -14,7 +14,7 @@ export async function getBookInfo(input: BookInfoInput): Promise<BookInfo> {
   const { sourceUrl, bookUrl } = input;
   const bookKey = makeBookKey(sourceUrl, bookUrl);
 
-  const source = findSource(sourceUrl);
+  const source = await findSource(sourceUrl);
   const rule = source?.rule?.bookInfo;
 
   const fallback = (): BookInfo => ({
@@ -73,10 +73,17 @@ export async function getBookInfo(input: BookInfoInput): Promise<BookInfo> {
   };
 }
 
-/** 按 bookSourceUrl 查找书源（直读 localStorage 主存储，lw:sources 由包 B 维护） */
-function findSource(sourceUrl: string): BookSource | null {
+/**
+ * 按 bookSourceUrl 查找书源。
+ * 书源权威源是包 B 的 sourceStore（内存 state，持久化在 IndexedDB），
+ * 动态 import 取值避免包 A ↔ 包 B 静态循环依赖。
+ */
+async function findSource(sourceUrl: string): Promise<BookSource | null> {
   try {
-    const list = lsGetJSON<BookSource[]>('sources', []);
+    const mod = (await import('@/store/sourceStore')) as {
+      useSourceStore?: { getState?: () => { sources?: BookSource[] } };
+    };
+    const list = mod.useSourceStore?.getState?.().sources ?? [];
     return list.find((s) => s.bookSourceUrl === sourceUrl) || null;
   } catch {
     return null;

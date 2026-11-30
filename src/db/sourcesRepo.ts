@@ -68,14 +68,32 @@ export function slimSource(s: BookSource): BookSource {
   };
 }
 
+/**
+ * 写入队列：书源全量写必须串行，否则并发写乱序会让旧快照覆盖新数据
+ * （典型症状：删除后立即导入，删除的全量写后到，导入的数据被抹掉）。
+ * 所有写操作（含删除）都走同一队列，保证"最后发起者最后写入"。
+ */
+let writeQueue: Promise<void> = Promise.resolve();
+
+/** 把一次写操作排入队列（返回其完成 Promise） */
+function enqueueWrite(task: () => Promise<void>): Promise<void> {
+  const next = writeQueue.then(task, task);
+  // 队列本身不因单次失败而中断
+  writeQueue = next.catch(() => undefined);
+  return next;
+}
+
 /** 导入/全量同步：瘦身后批量写 IDB（bulkPut 单事务，比逐条 get+put 快一个量级） */
 export async function syncSources(sources: BookSource[]): Promise<void> {
-  try {
-    await putSourcesBulk(sources.map(slimSource));
-  } catch (e) {
-    logger.warn('syncSources: IndexedDB bulk write failed:', e);
-  }
-  writeSourcesMeta(sources);
+  const snapshot = sources.map(slimSource);
+  return enqueueWrite(async () => {
+    try {
+      await putSourcesBulk(snapshot);
+    } catch (e) {
+      logger.warn('syncSources: IndexedDB bulk write failed:', e);
+    }
+    writeSourcesMeta(sources);
+  });
 }
 
 /**
@@ -128,13 +146,15 @@ export function sourcesEqual(a: BookSource[], b: BookSource[]): boolean {
   return true;
 }
 
-/** 删除单个书源 */
+/** 删除单个书源（与全量写同一队列，保证顺序一致） */
 export async function removeSourcePersisted(bookSourceUrl: string): Promise<void> {
-  try {
-    await daoDeleteSource(bookSourceUrl);
-  } catch (e) {
-    logger.warn('removeSourcePersisted failed:', e);
-  }
+  return enqueueWrite(async () => {
+    try {
+      await daoDeleteSource(bookSourceUrl);
+    } catch (e) {
+      logger.warn('removeSourcePersisted failed:', e);
+    }
+  });
 }
 
 /** 全部清空（诊断/重置用） */

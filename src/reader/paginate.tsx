@@ -1,5 +1,5 @@
 // ============ 分页/滚动引擎：scroll 文档流整章 / slide+click CSS columns + scroll-snap ============
-import { forwardRef, useEffect, useImperativeHandle, useRef, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
 import { Box } from '@mui/material';
 
 /** 滚动/翻页位置回调（节流 1s，与 readerStore.onScroll 对接） */
@@ -172,14 +172,18 @@ export interface PagedPagerProps {
   /** 恢复到的页内比例 0..1（书重开时） */
   initialPos?: number;
   onCenterTap?: () => void;
+  /** 到章边界（无法再翻页）时回调：'prev' | 'next'，由外层切章 */
+  onBoundary?: (dir: 'prev' | 'next') => void;
 }
 
 export const PagedPager = forwardRef<PagerHandle, PagedPagerProps>(function PagedPager(
-  { chapterIndex, content, typography, pagePadding, clickMode, onPosition, initialPos = 0, onCenterTap },
+  { chapterIndex, content, typography, pagePadding, clickMode, onPosition, initialPos = 0, onCenterTap, onBoundary },
   ref,
 ) {
   const boxRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  /** 实测的页宽（= 容器 clientWidth），列宽按此设定，保证滚动步长与页宽一致 */
+  const [pageWidth, setPageWidth] = useState(0);
   const pageCountRef = useRef(1);
   const pendingPosRef = useRef(0);
   const dragRef = useRef<{ startX: number; lastX: number; t0: number } | null>(null);
@@ -189,14 +193,15 @@ export const PagedPager = forwardRef<PagerHandle, PagedPagerProps>(function Page
     throttled.current = throttle1s((pos: number, pct: number) => onPosition(pos, pct));
   }, [onPosition]);
 
-  /** 章内容被切成的横向页数（列数） */
+  /** 章内容被切成的横向页数（列数）
+   *  注意：CSS columns 下多列内容溢出在滚动容器（box）上，
+   *  内层元素 scrollWidth 恒为单列宽，必须读 box.scrollWidth 才能拿到总列宽。 */
   const measure = (): number => {
     const box = boxRef.current;
-    const inner = contentRef.current;
-    if (!box || !inner) return 1;
-    const colWidth = box.clientWidth - pagePadding * 2;
-    const gap = pagePadding * 2;
-    const cols = Math.max(1, Math.ceil((inner.scrollWidth + gap / 2) / (colWidth + gap)));
+    if (!box) return 1;
+    const viewWidth = Math.max(1, box.clientWidth);
+    const total = Math.max(viewWidth, box.scrollWidth);
+    const cols = Math.max(1, Math.ceil(total / viewWidth));
     pageCountRef.current = cols;
     return cols;
   };
@@ -261,6 +266,7 @@ export const PagedPager = forwardRef<PagerHandle, PagedPagerProps>(function Page
     const box = boxRef.current;
     if (!box) return;
     const raf = requestAnimationFrame(() => {
+      setPageWidth(box.clientWidth);
       measure();
       const step = box.clientWidth;
       const maxScroll = step * Math.max(0, pageCountRef.current - 1);
@@ -288,13 +294,18 @@ export const PagedPager = forwardRef<PagerHandle, PagedPagerProps>(function Page
     dragRef.current = { startX: e.clientX, lastX: e.clientX, t0: Date.now() };
   };
 
+  /** 分区翻页；到章边界（pageBy 返回 false）时通知外层切章 */
+  const turn = (dir: 1 | -1): void => {
+    if (!pageBy(dir)) onBoundary?.(dir === 1 ? 'next' : 'prev');
+  };
+
   const handlePointerUp = (e: PointerEvent<HTMLDivElement>): void => {
     const drag = dragRef.current;
     dragRef.current = null;
     const zone = tapZoneOf(e.clientX, window.innerWidth);
     if (clickMode) {
-      if (zone === 'left') pageBy(-1);
-      else if (zone === 'right') pageBy(1);
+      if (zone === 'left') turn(-1);
+      else if (zone === 'right') turn(1);
       else if (onCenterTap) onCenterTap();
       return;
     }
@@ -303,8 +314,8 @@ export const PagedPager = forwardRef<PagerHandle, PagedPagerProps>(function Page
     const moved = Math.abs(e.clientX - drag.startX);
     const quick = Date.now() - drag.t0 < 300;
     if (moved < 40 && quick) {
-      if (zone === 'left') pageBy(-1);
-      else if (zone === 'right') pageBy(1);
+      if (zone === 'left') turn(-1);
+      else if (zone === 'right') turn(1);
       else if (onCenterTap) onCenterTap();
     }
   };
@@ -334,11 +345,13 @@ export const PagedPager = forwardRef<PagerHandle, PagedPagerProps>(function Page
         className="reader-content"
         style={{
           ...typography,
-          width: `calc(100vw - ${pagePadding * 2}px)`,
+          // 宽度 = 页宽（= 容器 clientWidth），CSS columns 按此宽度切列
+          width: pageWidth ? `${pageWidth}px` : '100%',
           flexShrink: 0,
-          // CSS columns：整章切成横向页
-          columnWidth: '100vw',
-          columnGap: `${pagePadding * 2}px`,
+          // CSS columns：整章切成横向页。
+          // 列宽取页宽、列间距为 0 → 滚动步长恰为 clientWidth，翻页不错位。
+          columnWidth: pageWidth ? `${pageWidth}px` : '100vw',
+          columnGap: '0px',
           height: '100%',
         }}
       >

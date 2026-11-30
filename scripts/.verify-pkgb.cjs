@@ -7091,13 +7091,22 @@ function slimSource(s) {
     // extra 不持久化：缓存性质，丢弃（volume/type/concurrentRate 等本系统未消费）
   };
 }
+var writeQueue = Promise.resolve();
+function enqueueWrite(task) {
+  const next = writeQueue.then(task, task);
+  writeQueue = next.catch(() => void 0);
+  return next;
+}
 async function syncSources(sources) {
-  try {
-    await putSourcesBulk(sources.map(slimSource));
-  } catch (e) {
-    logger.warn("syncSources: IndexedDB bulk write failed:", e);
-  }
-  writeSourcesMeta(sources);
+  const snapshot = sources.map(slimSource);
+  return enqueueWrite(async () => {
+    try {
+      await putSourcesBulk(snapshot);
+    } catch (e) {
+      logger.warn("syncSources: IndexedDB bulk write failed:", e);
+    }
+    writeSourcesMeta(sources);
+  });
 }
 async function loadSources() {
   try {
