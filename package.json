@@ -1,0 +1,40 @@
+{
+  "name": "legado-web-reader",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Pure frontend web port of legado (阅读3.0) book reader, hosted on GitHub Pages",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "build:gh-pages": "tsc -b && vite build --base /legado-web-reader/",
+    "preview": "vite preview",
+    "typecheck": "tsc -b --force"
+  },
+  "dependencies": {
+    "@emotion/react": "^11.11.4",
+    "@emotion/styled": "^11.11.5",
+    "@mui/icons-material": "^5.15.14",
+    "@mui/material": "^5.15.14",
+    "chardet": "^2.0.0",
+    "dexie": "^4.0.4",
+    "dexie-react-hooks": "^1.1.7",
+    "jszip": "^3.10.1",
+    "jsonpath-plus": "^9.0.0",
+    "linkedom": "^0.18.4",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.22.3",
+    "zustand": "^4.5.2"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.74",
+    "@types/react-dom": "^18.2.24",
+    "@vitejs/plugin-react": "^4.3.0",
+    "css-select": "^1.2.0",
+    "css-what": "^6.1.0",
+    "htmlparser2": "^9.1.0",
+    "typescript": "^5.4.5",
+    "vite": "^5.2.8"
+  }
+}

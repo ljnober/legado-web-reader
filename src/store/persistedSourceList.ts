@@ -1,0 +1,202 @@
+// ============ 持久化书源 JSON 数组编解码与迁移（包 B） ============
+// 兼容 legado 书源仓库的三种文本形态：单对象 / 对象数组 / 多对象裸拼接。
+
+import { mkError, logger, APP_VERSION } from '@/types';
+import type { AppError, BookSource } from '@/types';
+
+/** 迁移结果 */
+export interface MigrateResult {
+  sources: BookSource[];
+  skipped: number;
+  errors: AppError[];
+}
+
+/**
+ * 书源 JSON 数组解码：JSON.parse 单对象 / 数组 / 多对象裸拼接（`}{` 边界切分 + JSON fix）。
+ * JSON fix：裸拼接对象间无逗号 → 正则插补逗号后重试整体解析。
+ */
+export function decodeSourceList(text: string): { sources: BookSource[]; errors: AppError[] } {
+  const errors: AppError[] = [];
+  const trimmed = text.trim();
+  if (!trimmed) return { sources: [], errors };
+
+  // 1) 直接整体解析
+  const direct = tryParseCandidates(trimmed);
+  if (direct.ok) return { sources: normalizeSourceList(direct.value, errors), errors };
+
+  // 2) 多对象裸拼接：对象间边界（} 后跟空白 + {）插补逗号，外层补 [ ]
+  const fixed = `[${trimmed.replace(/\}\s*\{/g, '},{')}]`;
+  const fixedResult = tryParseCandidates(fixed);
+  if (fixedResult.ok) return { sources: normalizeSourceList(fixedResult.value, errors), errors };
+
+  // 3) 整体解析失败 → 按平衡大括号逐段截取（容错截断/夹杂文本）
+  const chunks = splitBalancedObjects(trimmed);
+  let recovered = 0;
+  const sources: BookSource[] = [];
+  for (const chunk of chunks) {
+    const r = tryParseCandidates(chunk);
+    if (r.ok) {
+      const list = normalizeSourceList(r.value, errors);
+      sources.push(...list);
+      recovered += 1;
+    }
+  }
+  if (recovered === 0) {
+    errors.push(mkError('parse', `书源 JSON 解析失败（已尝试整体/拼接修复/分段截取）: ${direct.error}`));
+  } else {
+    logger.info(`decodeSourceList: 分段截取恢复 ${recovered} 段`);
+  }
+  return { sources, errors };
+}
+
+/** 依次尝试原始 / 逗号修复形态的 JSON.parse */
+function tryParseCandidates(text: string): { ok: boolean; value?: unknown; error?: string } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    try {
+      return { ok: true, value: JSON.parse(text.replace(/\}\s*,\s*\{/g, '},{').replace(/,\s*\]/g, ']')) };
+    } catch (e2) {
+      return { ok: false, error: e2 instanceof Error ? e2.message : String(e2) };
+    }
+  }
+}
+
+/** 按大括号平衡（跳过字符串字面量）切出顶层对象片段 */
+function splitBalancedObjects(text: string): string[] {
+  const chunks: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      if (depth > 0) inStr = true;
+      continue;
+    }
+    if (c === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (c === '}') {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        chunks.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return chunks;
+}
+
+/** 解析结果规整为 BookSource[]：数组装单对象，剔除非书源对象并计数 */
+function normalizeSourceList(value: unknown, errors: AppError[]): BookSource[] {
+  const arr: unknown[] = Array.isArray(value) ? value : [value];
+  const out: BookSource[] = [];
+  for (const item of arr) {
+    const s = normalizeSource(item);
+    if (s) out.push(s);
+    else errors.push(mkError('parse', '跳过非书源对象（缺 bookSourceUrl）'));
+  }
+  return out;
+}
+
+/** 单对象 → BookSource：已知字段显式拷贝 + extra 原样保留（P2 预留点） */
+function normalizeSource(item: unknown): BookSource | null {
+  if (!item || typeof item !== 'object') return null;
+  const o = item as Record<string, unknown>;
+  const url = o['bookSourceUrl'];
+  if (typeof url !== 'string' || !url) return null;
+  const KNOWN = new Set([
+    'bookSourceUrl', 'bookSourceName', 'bookSourceGroup', 'bookSourceComment',
+    'customOrder', 'enabled', 'enabledExplore', 'headerMap', 'loginUrl',
+    'searchUrl', 'exploreUrl', 'rule',
+  ]);
+  const extra: Record<string, unknown> = {};
+  for (const k of Object.keys(o)) {
+    if (!KNOWN.has(k)) extra[k] = o[k];
+  }
+  const rule = o['rule'];
+  return {
+    bookSourceUrl: url,
+    bookSourceName: typeof o['bookSourceName'] === 'string' ? o['bookSourceName'] : url,
+    bookSourceGroup: typeof o['bookSourceGroup'] === 'string' ? o['bookSourceGroup'] : undefined,
+    bookSourceComment: typeof o['bookSourceComment'] === 'string' ? o['bookSourceComment'] : undefined,
+    customOrder: typeof o['customOrder'] === 'number' ? o['customOrder'] : Number.NaN, // 无效值由调用方重排
+    enabled: o['enabled'] !== false,
+    enabledExplore: o['enabledExplore'] === true,
+    headerMap: isStrMap(o['headerMap']) ? o['headerMap'] : undefined,
+    loginUrl: typeof o['loginUrl'] === 'string' ? o['loginUrl'] : undefined,
+    searchUrl: typeof o['searchUrl'] === 'string' ? o['searchUrl'] : undefined,
+    exploreUrl: typeof o['exploreUrl'] === 'string' ? o['exploreUrl'] : undefined,
+    rule: rule && typeof rule === 'object' ? (rule as BookSource['rule']) : undefined,
+    extra: Object.keys(extra).length > 0 ? extra : undefined,
+  };
+}
+
+function isStrMap(v: unknown): v is Record<string, string> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  return Object.values(v).every((x) => typeof x === 'string');
+}
+
+/** NaN customOrder 就地重排（追加在尾部，保证持久化数组不含 NaN） */
+export function sanitizeCustomOrder(sources: BookSource[]): BookSource[] {
+  let maxOrder = -1;
+  for (const s of sources) {
+    if (Number.isFinite(s.customOrder) && s.customOrder > maxOrder) maxOrder = s.customOrder;
+  }
+  let nextOrder = maxOrder + 1;
+  return sources.map((s) =>
+    Number.isFinite(s.customOrder) ? s : { ...s, customOrder: nextOrder++ },
+  );
+}
+
+/** 持久化数组 schema 版本（未来字段迁移用） */
+export const PERSISTED_SCHEMA_VERSION = 1;
+
+/** 写入 localStorage 的信封：带 schema 版本与写入时间，未来迁移可识别 */
+export interface PersistedSourceEnvelope {
+  schemaVersion: number;
+  appVersion: string;
+  savedAt: string;
+  sources: BookSource[];
+}
+
+export function encodeSourceList(sources: BookSource[]): string {
+  const envelope: PersistedSourceEnvelope = {
+    schemaVersion: PERSISTED_SCHEMA_VERSION,
+    appVersion: APP_VERSION,
+    savedAt: new Date().toISOString(),
+    sources: sanitizeCustomOrder(sources),
+  };
+  return JSON.stringify(envelope);
+}
+
+/** 信封解码：兼容 v0（裸数组）与 v1（信封）两种历史形态 */
+export function parsePersistedSourceList(text: string): { sources: BookSource[]; error?: AppError } {
+  try {
+    const v: unknown = JSON.parse(text);
+    if (Array.isArray(v)) {
+      return { sources: sanitizeCustomOrder(v.filter(isBookSourceLike)) };
+    }
+    if (v && typeof v === 'object') {
+      const env = v as Partial<PersistedSourceEnvelope>;
+      if (Array.isArray(env.sources)) {
+        return { sources: sanitizeCustomOrder(env.sources.filter(isBookSourceLike)) };
+      }
+    }
+    return { sources: [], error: mkError('storage', 'lw:sources 数据结构无法识别') };
+  } catch (e) {
+    return { sources: [], error: mkError('storage', `lw:sources JSON 解析失败: ${String(e)}`) };
+  }
+}
+
+function isBookSourceLike(v: unknown): v is BookSource {
+  return !!v && typeof v === 'object' && typeof (v as BookSource).bookSourceUrl === 'string';
+}

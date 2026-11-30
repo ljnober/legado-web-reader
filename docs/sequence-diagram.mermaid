@@ -1,0 +1,85 @@
+%%{init: {'theme': 'neutral'}}%%
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant SP as SearchPage<br/>(包C UI)
+    participant SS as searchStore<br/>(包B)
+    participant SM as searchManager<br/>(包A)
+    participant SRC as source/*.ts<br/>(包A)
+    participant HTTP as net/http<br/>(包A)
+    participant PX as net/proxy<br/>(包A)
+    participant ST as settingsStore<br/>(包B)
+    participant ENG as engine<br/>(包A)
+    participant DB as db/dao<br/>(包B)
+    participant BSP as BookshelfPage<br/>(包C UI)
+    participant BS as bookshelfStore<br/>(包B)
+
+    Note over U,BS: 流程1 · 多源并发搜索（P0）
+
+    U->>SP: 输入关键词，点击搜索
+    SP->>SS: startSearch(keyword)
+    SS->>SM: searchBooks(keyword, {sources, onSourceResult, onSourceError, onDone})
+    SM->>ST: 动态 import → getProxyChain()（一次）
+    ST-->>SM: ProxyConfig[]（公共+自定义 enabled 项）
+    SM->>SM: p-limit(6) 并发调度各源
+
+    par 每个启用书源（并发）
+        SM->>SRC: buildSearchUrl(source, keyword)
+        SRC-->>SM: searchUrl（{{key}}/{{page}} 替换 / POST 判定）
+        SM->>HTTP: fetchViaProxies(searchUrl)
+        HTTP->>PX: loadPublicProxies()（24h 缓存）
+        PX-->>HTTP: ProxyConfig[]
+        HTTP->>HTTP: 进程内缓存查询 → 未命中 → 逐代理尝试<br/>（超时/非2xx 切换下一个，记录 ProxyAttempt）
+        HTTP-->>SM: FetchViaProxyResult{ok, text, via, attempts}
+        SM->>ENG: analyzeRule(ruleSearch.bookList, {data:text, baseUrl})
+        ENG-->>SM: AnalyzeResult{list:[html片段]}
+        SM->>ENG: 逐条 analyzeRule(name/author/coverUrl/bookUrl...)
+        ENG-->>SM: AnalyzeResult{value}
+        SM->>SRC: resolveRelativeUrl(bookUrl, baseUrl) 构造 SearchBook
+        SM--)SS: onSourceResult(source, books) → results 流式上屏
+    and 单源失败
+        SM--)SS: onSourceError(source, err)（不影响其他源）
+    end
+
+    SM--)SS: onDone(SearchSummary{okSources, failedSources})
+    SS->>SS: stopSearch 清理 abort
+
+    Note over U,BS: 流程2 · 详情 → 加书架 → 阅读进度记忆（P0）
+
+    U->>SP: 点击搜索结果条目
+    SP->>SP: 跳转 /detail/:bookKey
+    SP->>SRC: getBookInfo({bookUrl, sourceUrl, ...})
+    SRC->>HTTP: fetchViaProxies(bookUrl)
+    HTTP-->>SRC: HTML
+    SRC->>ENG: analyzeRule(ruleBookInfo.name/intro/coverUrl/tocUrl...)
+    ENG-->>SRC: BookInfo 字段
+    SRC-->>SP: BookInfo（失败回退 SearchBook 字段）
+
+    U->>BSP: 加入书架 / 开始阅读
+    BSP->>BS: addToShelf(info, chapters?)
+    BS->>DB: putBook(BookshelfItem) + saveChapters(bookKey, chapters)
+    DB-->>BS: PutResult
+
+    U->>BSP: 点击「开始阅读」
+    BSP->>BSP: 跳转 /read/:bookKey
+    BSP->>DB: loadContent(bookKey, chapterIndex)
+    alt 缓存命中
+        DB-->>BSP: CachedContent → 直接渲染
+    else 未命中
+        BSP->>SRC: getContent(bookInfo, chapterUrl)
+        SRC->>HTTP: fetchViaProxies(chapterUrl)
+        SRC->>ENG: analyzeRule(ruleContent.content)
+        ENG-->>SRC: 正文文本
+        SRC-->>BSP: content
+        BSP->>DB: saveContent(CachedContent)
+    end
+    BSP->>DB: updateProgress(bookKey, {chapterIndex, pos, percent})
+    BSP->>BS: saveProgress → Dexie + state.books 同步
+
+    Note over U,BS: 流程3 · 本地 TXT/EPUB 导入（P1，包B 内闭环）
+
+    U->>BSP: ProfilePage 选择 .txt 文件
+    BSP->>BSP: parseTxt(file)
+    BSP->>BSP: localBookToShelfItem(ParsedLocalBook)
+    BSP->>BS: addToShelf(info, chapters)
+    BSP->>DB: saveContent(逐章) → 章节内容进 cache 表

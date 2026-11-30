@@ -1,0 +1,274 @@
+%%{init: {'theme': 'neutral'}}%%
+classDiagram
+    direction LR
+
+    class SearchBook {
+        +string bookKey
+        +string sourceUrl
+        +string bookUrl
+        +string name
+        +string author
+        +string kind
+        +string latestChapter
+        +string intro
+        +string coverUrl
+    }
+
+    class BookInfo {
+        +string bookKey
+        +string sourceUrl
+        +string bookUrl
+        +string tocUrl
+        +string name
+        +string author
+        +string kind
+        +string coverUrl
+        +string intro
+        +string latestChapter
+        +Chapter[] chapters
+    }
+
+    class Chapter {
+        +number index
+        +string title
+        +string url
+        +bool isVip
+    }
+
+    class BookshelfItem {
+        +string bookKey
+        +BookInfoNoChapters info
+        +ReadingProgress progress
+        +string group
+        +string addedAt
+        +bool pinned
+    }
+
+    class ReadingProgress {
+        +number chapterIndex
+        +string chapterTitle
+        +number pos
+        +number percent
+        +string updatedAt
+        +ReadStatus status
+    }
+
+    class CachedContent {
+        +string cacheKey
+        +string bookKey
+        +number chapterIndex
+        +string title
+        +string content
+        +string cachedAt
+    }
+
+    class BookSource {
+        +string bookSourceUrl
+        +string bookSourceName
+        +string bookSourceGroup
+        +number customOrder
+        +bool enabled
+        +bool enabledExplore
+        +Record~string,string~ headerMap
+        +string searchUrl
+        +string exploreUrl
+        +BookSourceRule rule
+        +Record~string,unknown~ extra
+    }
+
+    class ProxyConfig {
+        +string id
+        +ProxyKind kind
+        +string urlTemplate
+        +Record~string,string~ headers
+        +bool enabled
+        +string name
+    }
+
+    class ReadConfig {
+        +number fontSize
+        +number lineHeight
+        +string fontFamily
+        +PageMode pageMode
+        +number palette
+        +ThemeMode theme
+        +number brightness
+        +number menuTimeoutMs
+        +bool predownload
+    }
+
+    class AppError {
+        +AppErrorKind kind
+        +string message
+        +string url
+        +string sourceUrl
+        +unknown cause
+    }
+
+    class NetHttp {
+        <<module · 包A>>
+        +fetchViaProxy(url, options) FetchViaProxyResult
+        +fetchViaProxies(url, options) FetchViaProxyResult
+        +testProxy(proxy) TestProxyResult
+        +lastProxyId string
+    }
+
+    class NetProxy {
+        <<module · 包A>>
+        +DEFAULT_CUSTOM_PROXY_TEMPLATE string
+        +FALLBACK_PUBLIC_PROXIES
+        +loadPublicProxies() ProxyConfig[]
+        +expandProxyUrl(proxy, targetUrl) string
+    }
+
+    class EngineIndex {
+        <<module · 包A>>
+        +analyzeRule(rule, ctx) AnalyzeResult
+        +detectRuleKind(rule) RuleKind
+        +jsonPathQuery(obj, path) unknown[]
+        +resolveRelativeUrl(maybe, baseUrl) string
+    }
+
+    class SourceFlow {
+        <<module · 包A>>
+        +searchBooks(keyword, opts, onDone) void
+        +buildSearchUrl(source, key, page) string
+        +parseExploreUrl(source)
+        +exploreBooks(source, exploreUrl) SearchBook[]
+        +getBookInfo(input) BookInfo
+        +getChapterList(bookInfo) Chapter[]
+        +getContent(bookInfo, chapterUrl) string
+        +testSource(source)
+    }
+
+    class LegadoDB {
+        <<Dexie · 包B>>
+        +books Table
+        +sources Table
+        +chapters Table
+        +cache Table
+        +settings Table
+    }
+
+    class Dao {
+        <<module · 包B>>
+        +getAllBooks() BookshelfItem[]
+        +putBook(item) PutResult
+        +deleteBook(bookKey) void
+        +updateProgress(bookKey, progress) void
+        +saveChapters(bookKey, chapters) void
+        +loadChapters(bookKey) Chapter[]
+        +saveContent(entry) void
+        +loadContent(bookKey, idx) CachedContent
+        +getSetting(key, fallback) T
+        +setSetting(key, value) void
+    }
+
+    class SourceStore {
+        <<zustand · 包B>>
+        +sources BookSource[]
+        +hydrate() void
+        +importFromUrl(url) SourceImportResult[]
+        +importFromText(text) SourceImportResult[]
+        +importFromFile(file) SourceImportResult[]
+        +toggleEnabled(url, enabled) void
+        +removeSource(url) void
+        +getEnabledSources() BookSource[]
+    }
+
+    class BookshelfStore {
+        <<zustand · 包B>>
+        +books BookshelfItem[]
+        +currentBook BookInfo
+        +chapters Chapter[]
+        +addToShelf(info, chapters) bool
+        +removeFromShelf(bookKey) void
+        +saveProgress(bookKey, progress) void
+    }
+
+    class SettingsStore {
+        <<zustand · 包B>>
+        +read ReadConfig
+        +proxyList ProxyConfig[]
+        +customProxyTemplate string
+        +setRead(patch) void
+        +getProxyChain() ProxyConfig[]
+    }
+
+    class ReaderStore {
+        <<zustand · 包B>>
+        +content string
+        +loading bool
+        +chapterIndex number
+        +menuVisible bool
+        +openChapter(bookKey, index) void
+        +nextChapter() void
+        +prevChapter() void
+        +prefetchNext() void
+        +onScroll(pos) void
+        +resetReader() void
+    }
+
+    class SearchStore {
+        <<zustand · 包B>>
+        +results SearchBook[]
+        +searching string[]
+        +done number
+        +total number
+        +startSearch(keyword) void
+        +stopSearch() void
+    }
+
+    class ImportLocal {
+        <<module · 包B>>
+        +parseTxt(file) ParseTxtResult
+        +parseEpub(file) ParseEpubResult
+    }
+
+    class UILayer {
+        <<pages/reader/components · 包C>>
+        +MainLayout
+        +BookshelfPage
+        +ExplorePage
+        +SearchPage
+        +BookDetailPage
+        +SourceManagePage
+        +ProxySettingsPage
+        +ProfilePage
+        +ReaderPage
+        +ThemeRegistry
+    }
+
+    BookshelfItem o-- BookInfo : info
+    BookshelfItem o-- ReadingProgress : progress
+    BookInfo o-- Chapter : chapters
+    CachedContent --> Chapter : 章节正文缓存
+    SearchBook ..> BookInfo : getBookInfo 扩展
+    BookSource o-- ProxyConfig : 经代理链访问
+
+    SourceFlow --> EngineIndex : analyzeRule
+    SourceFlow --> NetHttp : fetchViaProxies
+    NetHttp --> NetProxy : loadPublicProxies / expandProxyUrl
+    NetHttp ..> SettingsStore : 动态 import 取代理链
+
+    SourceStore --> Dao : sources 表读写
+    BookshelfStore --> Dao : books/chapters 读写
+    ReaderStore --> Dao : cache 读写
+    ReaderStore --> SourceFlow : getContent
+    SearchStore --> SourceFlow : searchBooks
+    SettingsStore --> Dao : settings 表
+    ImportLocal --> BookshelfStore : localBookToShelfItem
+
+    UILayer --> BookshelfStore
+    UILayer --> SourceStore
+    UILayer --> SettingsStore
+    UILayer --> ReaderStore
+    UILayer --> SearchStore
+    UILayer --> ImportLocal : 本地书导入
+    UILayer --> SourceFlow : 详情/目录直调
+
+    Dao --> LegadoDB
+    EngineIndex --> AppError : mkError('rule')
+    NetHttp --> AppError : mkError('proxy')
+    ImportLocal --> AppError : mkError('parse')
+    Dao --> AppError : mkError('storage')
