@@ -6,3 +6,5 @@ npm-debug.log*
 test-results/
 playwright-report/
 .tmp-test/
+tsconfig.tsbuildinfo
+scripts/.verify-pkgb.cjs
