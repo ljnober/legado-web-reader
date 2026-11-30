@@ -194,6 +194,15 @@ export async function putSources(
   return { added, updated, failed };
 }
 
+/** 批量 upsert（bulkPut 单事务；大合集导入专用，避免逐条 get+put 的开销） */
+export async function putSourcesBulk(list: BookSource[]): Promise<void> {
+  try {
+    await db.sources.bulkPut(list);
+  } catch (e) {
+    throw storageError(e, 'putSourcesBulk');
+  }
+}
+
 export async function deleteSource(bookSourceUrl: string): Promise<void> {
   try {
     await db.sources.delete(bookSourceUrl);

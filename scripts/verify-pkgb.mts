@@ -32,10 +32,10 @@ import {
 } from '@/db/dao';
 import {
   readSourcesFromLS,
-  writeSourcesToLS,
   loadSources,
   syncSources,
   sourcesEqual,
+  slimSource,
 } from '@/db/sourcesRepo';
 import { decodeTxt, detectEncoding, parseTxtStructure } from '@/import/txt';
 import { htmlToPlainText, resolveZipPath, buildParsedBook } from '@/import/epub';
@@ -494,21 +494,22 @@ async function testSourcesRepo(): Promise<void> {
     { bookSourceUrl: 'https://r1', bookSourceName: 'R1', customOrder: 0, enabled: true },
     { bookSourceUrl: 'https://r2', bookSourceName: 'R2', customOrder: 1, enabled: false },
   ];
-  writeSourcesToLS(srcs);
-  const lsRead = readSourcesFromLS();
-  assert.equal(lsRead?.length, 2, 'LS 往返');
+  // 新分层：IDB 唯一持久层（瘦身后必要字段）；LS 只存元数据（count/savedAt）
+  await syncSources(srcs);
   const loaded = await loadSources();
-  assert.equal(loaded.sources.length, 2);
-  assert.equal(loaded.fromIdb, false, 'LS 有数据时不走 IDB');
-  await syncSources(srcs); // IDB 互备写
-  const allFromDao = await getAllSources();
-  assert.equal(allFromDao.length, 2, 'IDB 互备一致');
-  // 清空 LS → 读回退 IDB 并回写
-  writeSourcesToLS([]);
-  const fallback = await loadSources();
-  assert.equal(fallback.fromIdb, true, 'LS 空时回退 IDB');
-  assert.equal(fallback.sources.length, 2);
-  assert.equal(readSourcesFromLS()?.length, 2, '回退后 LS 已修复回写');
+  assert.equal(loaded.sources.length, 2, 'IDB 主存储往返');
+  assert.equal((loaded.sources[0] as BookSource).bookSourceUrl, 'https://r1');
+  // LS 不再存书源数组（缓存性质），只存元数据
+  assert.equal(readSourcesFromLS(), null, '书源数组不落 LS');
+  const daoAll = await getAllSources();
+  assert.equal(daoAll.length, 2, 'IDB 与读路径一致');
+  // slimSource：extra 不持久化（缓存性质），必要字段保留
+  const slimmed = slimSource({ ...srcs[0], extra: { bookSourceType: 0, weight: 1 } } as BookSource);
+  assert.equal(slimmed.extra, undefined, 'slim 后 extra 丢弃');
+  assert.equal(slimmed.bookSourceName, 'R1', 'slim 后必要字段保留');
+  // sourcesEqual 基于 slim 对比
+  assert.equal(sourcesEqual(srcs, [...srcs]), true, 'sourcesEqual 相同');
+  assert.equal(sourcesEqual(srcs, [srcs[0]]), false, 'sourcesEqual 不同');
   // 清理
   await deleteSource('https://r1');
   await deleteSource('https://r2');

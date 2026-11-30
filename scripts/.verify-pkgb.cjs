@@ -36,30 +36,16 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 function mkError(kind, message, extra) {
   return { kind, message, ...extra };
 }
-function lsGet(key, fallback) {
-  try {
-    return localStorage.getItem(LS_PREFIX + key) ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
 function lsSet(key, value) {
   try {
     localStorage.setItem(LS_PREFIX + key, value);
+    return true;
   } catch {
-  }
-}
-function lsGetJSON(key, fallback) {
-  const raw = lsGet(key, "");
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
+    return false;
   }
 }
 function lsSetJSON(key, value) {
-  lsSet(key, JSON.stringify(value));
+  return lsSet(key, JSON.stringify(value));
 }
 function toAppError(e, kind = "rule") {
   if (e && typeof e === "object" && "kind" in e && "message" in e) return e;
@@ -6403,6 +6389,7 @@ __export(dao_exports, {
   putBook: () => putBook,
   putSource: () => putSource,
   putSources: () => putSources,
+  putSourcesBulk: () => putSourcesBulk,
   saveChapters: () => saveChapters,
   saveContent: () => saveContent,
   setBookGroup: () => setBookGroup,
@@ -6530,6 +6517,13 @@ async function putSources(list) {
     failed2.push(storageError(e, "putSources(tx)"));
   }
   return { added, updated, failed: failed2 };
+}
+async function putSourcesBulk(list) {
+  try {
+    await db.sources.bulkPut(list);
+  } catch (e) {
+    throw storageError(e, "putSourcesBulk");
+  }
 }
 async function deleteSource(bookSourceUrl) {
   try {
@@ -7066,49 +7060,51 @@ init_dao();
 // src/db/sourcesRepo.ts
 init_types();
 init_dao();
-var SOURCES_LS_KEY = "sources";
-function readSourcesFromLS() {
-  try {
-    const arr = lsGetJSON(SOURCES_LS_KEY, []);
-    if (!Array.isArray(arr)) return null;
-    return arr.filter(
-      (s) => !!s && typeof s === "object" && typeof s.bookSourceUrl === "string"
-    );
-  } catch {
-    return null;
-  }
+var SOURCES_LS_KEY = "sources_meta";
+function writeSourcesMeta(sources) {
+  lsSetJSON(SOURCES_LS_KEY, {
+    count: sources.length,
+    savedAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
 }
-function writeSourcesToLS(sources) {
-  lsSetJSON(SOURCES_LS_KEY, sources);
+function slimSource(s) {
+  const raw = s;
+  const rule = s.rule ?? {
+    search: raw.ruleSearch,
+    bookInfo: raw.ruleBookInfo,
+    toc: raw.ruleToc,
+    content: raw.ruleContent
+  };
+  return {
+    bookSourceUrl: s.bookSourceUrl,
+    bookSourceName: s.bookSourceName.slice(0, 100),
+    bookSourceGroup: s.bookSourceGroup,
+    bookSourceComment: s.bookSourceComment?.slice(0, 200),
+    customOrder: s.customOrder,
+    enabled: s.enabled,
+    enabledExplore: s.enabledExplore,
+    headerMap: s.headerMap,
+    loginUrl: s.loginUrl,
+    searchUrl: s.searchUrl,
+    exploreUrl: s.exploreUrl,
+    rule
+    // extra 不持久化：缓存性质，丢弃（volume/type/concurrentRate 等本系统未消费）
+  };
 }
 async function syncSources(sources) {
-  writeSourcesToLS(sources);
   try {
-    const idb = await getAllSources();
-    if (!sourcesEqual(idb, sources)) {
-      await putSources(sources);
-    }
+    await putSourcesBulk(sources.map(slimSource));
   } catch (e) {
-    logger.warn("syncSources: IndexedDB mirror write failed:", e);
+    logger.warn("syncSources: IndexedDB bulk write failed:", e);
   }
+  writeSourcesMeta(sources);
 }
 async function loadSources() {
   try {
-    const ls2 = readSourcesFromLS();
-    if (ls2 !== null) {
-      if (ls2.length > 0) return { sources: ls2, fromIdb: false };
-      const idb = await getAllSources();
-      if (idb.length > 0) {
-        writeSourcesToLS(idb);
-        return { sources: idb, fromIdb: true };
-      }
-      return { sources: [], fromIdb: false };
-    }
-    throw mkError("storage", "localStorage sources \u6570\u636E\u635F\u574F");
+    const all = await getAllSources();
+    return { sources: all };
   } catch (e) {
-    const idb = await getAllSources().catch(() => []);
-    if (idb.length > 0) return { sources: idb, fromIdb: true, error: toAppError(e, "storage") };
-    return { sources: [], fromIdb: false, error: toAppError(e, "storage") };
+    return { sources: [], error: toAppError(e, "storage") };
   }
 }
 function sourcesEqual(a, b) {
@@ -7117,9 +7113,12 @@ function sourcesEqual(a, b) {
   for (const s of b) {
     const other = byUrl.get(s.bookSourceUrl);
     if (!other) return false;
-    if (JSON.stringify(other) !== JSON.stringify(s)) return false;
+    if (JSON.stringify(slimSource(other)) !== JSON.stringify(slimSource(s))) return false;
   }
   return true;
+}
+function readSourcesFromLS() {
+  return null;
 }
 
 // scripts/verify-pkgb.mts
@@ -7221,16 +7220,29 @@ function normalizeSource(item) {
     "enabled",
     "enabledExplore",
     "headerMap",
+    "header",
     "loginUrl",
     "searchUrl",
     "exploreUrl",
-    "rule"
+    "rule",
+    // 旧版 legado（3.0 早期）扁平规则字段：归一化进 rule.*，不进 extra
+    "ruleSearch",
+    "ruleBookInfo",
+    "ruleToc",
+    "ruleContent"
   ]);
   const extra = {};
   for (const k of Object.keys(o)) {
     if (!KNOWN.has(k)) extra[k] = o[k];
   }
-  const rule = o["rule"];
+  const rawRule = o["rule"] && typeof o["rule"] === "object" ? o["rule"] : void 0;
+  const rule = {
+    search: rawRule?.["search"] ?? o["ruleSearch"],
+    bookInfo: rawRule?.["bookInfo"] ?? o["ruleBookInfo"],
+    toc: rawRule?.["toc"] ?? o["ruleToc"],
+    content: rawRule?.["content"] ?? o["ruleContent"]
+  };
+  const headerMap = isStrMap(o["headerMap"]) ? o["headerMap"] : parseHeaderString(o["header"]);
   return {
     bookSourceUrl: url,
     bookSourceName: typeof o["bookSourceName"] === "string" ? o["bookSourceName"] : url,
@@ -7240,13 +7252,38 @@ function normalizeSource(item) {
     // 无效值由调用方重排
     enabled: o["enabled"] !== false,
     enabledExplore: o["enabledExplore"] === true,
-    headerMap: isStrMap(o["headerMap"]) ? o["headerMap"] : void 0,
+    headerMap,
     loginUrl: typeof o["loginUrl"] === "string" ? o["loginUrl"] : void 0,
     searchUrl: typeof o["searchUrl"] === "string" ? o["searchUrl"] : void 0,
     exploreUrl: typeof o["exploreUrl"] === "string" ? o["exploreUrl"] : void 0,
-    rule: rule && typeof rule === "object" ? rule : void 0,
+    rule: rule.search || rule.bookInfo || rule.toc || rule.content ? rule : void 0,
     extra: Object.keys(extra).length > 0 ? extra : void 0
   };
+}
+function parseHeaderString(v) {
+  if (typeof v !== "string" || !v.trim()) return void 0;
+  const t = v.trim();
+  if (t.startsWith("{")) {
+    try {
+      const obj = JSON.parse(t);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const entries = Object.entries(obj).filter(
+          (x) => typeof x[1] === "string"
+        );
+        return entries.length > 0 ? Object.fromEntries(entries) : void 0;
+      }
+    } catch {
+    }
+  }
+  const map = {};
+  for (const line of t.split(/\r?\n|(?<!\\)\|/)) {
+    const idx = line.indexOf(":") >= 0 ? line.indexOf(":") : line.indexOf("\uFF1A");
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (k) map[k] = val;
+  }
+  return Object.keys(map).length > 0 ? map : void 0;
 }
 function isStrMap(v) {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
@@ -7671,20 +7708,18 @@ async function testSourcesRepo() {
     { bookSourceUrl: "https://r1", bookSourceName: "R1", customOrder: 0, enabled: true },
     { bookSourceUrl: "https://r2", bookSourceName: "R2", customOrder: 1, enabled: false }
   ];
-  writeSourcesToLS(srcs);
-  const lsRead = readSourcesFromLS();
-  import_strict.default.equal(lsRead?.length, 2, "LS \u5F80\u8FD4");
-  const loaded = await loadSources();
-  import_strict.default.equal(loaded.sources.length, 2);
-  import_strict.default.equal(loaded.fromIdb, false, "LS \u6709\u6570\u636E\u65F6\u4E0D\u8D70 IDB");
   await syncSources(srcs);
-  const allFromDao = await getAllSources();
-  import_strict.default.equal(allFromDao.length, 2, "IDB \u4E92\u5907\u4E00\u81F4");
-  writeSourcesToLS([]);
-  const fallback = await loadSources();
-  import_strict.default.equal(fallback.fromIdb, true, "LS \u7A7A\u65F6\u56DE\u9000 IDB");
-  import_strict.default.equal(fallback.sources.length, 2);
-  import_strict.default.equal(readSourcesFromLS()?.length, 2, "\u56DE\u9000\u540E LS \u5DF2\u4FEE\u590D\u56DE\u5199");
+  const loaded = await loadSources();
+  import_strict.default.equal(loaded.sources.length, 2, "IDB \u4E3B\u5B58\u50A8\u5F80\u8FD4");
+  import_strict.default.equal(loaded.sources[0].bookSourceUrl, "https://r1");
+  import_strict.default.equal(readSourcesFromLS(), null, "\u4E66\u6E90\u6570\u7EC4\u4E0D\u843D LS");
+  const daoAll = await getAllSources();
+  import_strict.default.equal(daoAll.length, 2, "IDB \u4E0E\u8BFB\u8DEF\u5F84\u4E00\u81F4");
+  const slimmed = slimSource({ ...srcs[0], extra: { bookSourceType: 0, weight: 1 } });
+  import_strict.default.equal(slimmed.extra, void 0, "slim \u540E extra \u4E22\u5F03");
+  import_strict.default.equal(slimmed.bookSourceName, "R1", "slim \u540E\u5FC5\u8981\u5B57\u6BB5\u4FDD\u7559");
+  import_strict.default.equal(sourcesEqual(srcs, [...srcs]), true, "sourcesEqual \u76F8\u540C");
+  import_strict.default.equal(sourcesEqual(srcs, [srcs[0]]), false, "sourcesEqual \u4E0D\u540C");
   await deleteSource("https://r1");
   await deleteSource("https://r2");
 }
