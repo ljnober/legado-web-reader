@@ -30,9 +30,8 @@ interface BookInfoLike {
   latestChapter: string;
   chapters?: Chapter[];
 }
-/** bookshelfStore 的内部扩展动作（getBook / loadChaptersForCurrentBook） */
+/** bookshelfStore 的内部扩展动作（loadChaptersForCurrentBook） */
 interface BookshelfExtended {
-  getBook: (bookKey: string) => Promise<BookshelfItem | undefined>;
   loadChaptersForCurrentBook: (bookKey: string) => Promise<Chapter[]>;
 }
 
@@ -92,8 +91,10 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
 
   /**
    * 打开章节：先查 Dexie 缓存，未命中拉网络正文并写缓存；成功后按设置预下载下一章。
+   * 记忆 bookKey 供 nextChapter/prevChapter/onScroll 使用（UI 无需重复传参）。
    */
   openChapter: async (bookKey, index) => {
+    activeBookKey = bookKey;
     set({ loading: true, error: null, chapterIndex: index });
     try {
       // 1) 目录（bookshelfStore 缓存优先，否则从 Dexie chapters 表装载）
@@ -146,7 +147,7 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
 
   nextChapter: async () => {
     const { chapterIndex, totalChapters } = get();
-    const bookKey = useBookshelfStore.getState().currentBook?.bookKey;
+    const bookKey = effectiveBookKey();
     if (!bookKey) return;
     if (chapterIndex + 1 >= totalChapters) return;
     await get().openChapter(bookKey, chapterIndex + 1);
@@ -154,7 +155,7 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
 
   prevChapter: async () => {
     const { chapterIndex } = get();
-    const bookKey = useBookshelfStore.getState().currentBook?.bookKey;
+    const bookKey = effectiveBookKey();
     if (!bookKey) return;
     if (chapterIndex <= 0) return;
     await get().openChapter(bookKey, chapterIndex - 1);
@@ -164,7 +165,7 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
   prefetchNext: async () => {
     if (!readConfig().predownload) return;
     const { chapterIndex, totalChapters } = get();
-    const bookKey = useBookshelfStore.getState().currentBook?.bookKey;
+    const bookKey = effectiveBookKey();
     if (!bookKey) return;
     const next = chapterIndex + 1;
     if (next >= totalChapters) return;
@@ -200,36 +201,34 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
   setSettingsVisible: (v) => set({ settingsVisible: v }),
   setTocVisible: (v) => set({ tocVisible: v }),
 
-  /** 滚动模式位置回调：内部节流 1s 保存进度（UI 只管透传 pos） */
+  /** 滚动模式位置回调：内部节流 1s 保存进度（UI 只管透传 pos；滚动=px，分页=0..1 章内比例） */
   onScroll: (pos) => {
     const now = Date.now();
-    const last = lastScrollAt;
-    if (now - last < 1000) return;
+    if (now - lastScrollAt < 1000) return;
     lastScrollAt = now;
-    const bookKey = useBookshelfStore.getState().currentBook?.bookKey;
+    const bookKey = effectiveBookKey();
     if (!bookKey) return;
     const { chapterIndex, totalChapters } = get();
     const chapters = useBookshelfStore.getState().chapters;
     const title = chapters.find((c) => c.index === chapterIndex)?.title ?? '';
-    const shelf = useBookshelfStore.getState();
-    const item = (shelf as unknown as BookshelfExtended).getBook;
-    void item(bookKey).then((book) => {
-      const percent =
-        totalChapters > 0 ? Math.round(((chapterIndex + pos) / totalChapters) * 100) : 0;
-      void shelf.saveProgress(bookKey, {
+    const percent =
+      totalChapters > 0 ? Math.round(((chapterIndex + pos) / totalChapters) * 100) : 0;
+    void useBookshelfStore
+      .getState()
+      .saveProgress(bookKey, {
         chapterIndex,
         chapterTitle: title,
         pos,
         percent,
         updatedAt: new Date().toISOString(),
         status: 'reading',
-      });
-      void book; // 保住 book 查询失败也不中断进度保存
-    });
+      })
+      .catch((e) => logger.debug('onScroll saveProgress failed:', e));
   },
 
   /** 退出阅读页：清空临时状态 */
   resetReader: () => {
+    activeBookKey = '';
     set({
       content: '',
       loading: false,
