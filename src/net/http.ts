@@ -2,7 +2,14 @@
 // 纯前端 CORS 对抗核心：默认直连（manywall 书源公开 API 均带 CORS 头），
 // 失败后按代理链轮换；进程内 Map 缓存 5 分钟 TTL；noCache 直连不缓存。
 import { DEBUG_NET } from '@/net/debugFlag';
-import { expandProxyUrl, loadPublicProxies, mkProxyError } from '@/net/proxy';
+import {
+  expandProxyUrl,
+  loadPublicProxies,
+  mkProxyError,
+  isCircuitOpen,
+  markProxySuccess,
+  markProxyFailure,
+} from '@/net/proxy';
 import type {
   FetchViaProxyResult,
   FetchViaProxiesOptions,
@@ -81,8 +88,10 @@ async function attemptOnce(
     const { status, text } = await rawFetchText(url, method, headers, body, timeoutMs);
     const ms = Date.now() - startedAt;
     if (status >= 200 && status < 300) {
+      markProxySuccess(proxy?.id || DIRECT_PROXY_ID);
       return { attempt: { proxyId: proxy?.id || DIRECT_PROXY_ID, ok: true, ms }, status, text };
     }
+    markProxyFailure(proxy?.id || DIRECT_PROXY_ID);
     return {
       attempt: { proxyId: proxy?.id || DIRECT_PROXY_ID, ok: false, ms, error: `HTTP ${status}` },
       status,
@@ -90,6 +99,7 @@ async function attemptOnce(
     };
   } catch (e) {
     const ms = Date.now() - startedAt;
+    markProxyFailure(proxy?.id || DIRECT_PROXY_ID);
     const err = toAppError(e, 'proxy');
     return {
       attempt: {
@@ -181,7 +191,7 @@ export async function fetchViaProxies(
   options?: FetchViaProxiesOptions & { noCache?: boolean },
 ): Promise<FetchViaProxyResult> {
   const method = options?.method || (options?.body ? 'POST' : 'GET');
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const noCache = options?.noCache ?? false;
   const key = cacheKeyOf(url, method, options?.body);
 
@@ -194,8 +204,14 @@ export async function fetchViaProxies(
     }
   }
 
-  // 2. 直连 → 3. 代理链轮换
-  const chain = await loadProxyChain(options?.proxies);
+  // 2. 直连 → 3. 代理链轮换（熔断冷却中的代理被跳过，避免每个源重复等待死代理）
+  const chain = (await loadProxyChain(options?.proxies)).filter((p) => {
+    if (isCircuitOpen(p.id)) {
+      netDebug(`[fetchViaProxies] 跳过熔断中的代理 ${p.name}`);
+      return false;
+    }
+    return true;
+  });
   const candidates: (ProxyConfig | null)[] = [null, ...chain]; // null = 直连
   const attempts: ProxyAttempt[] = [];
   const startedAt = Date.now();
@@ -225,10 +241,16 @@ export async function fetchViaProxies(
     }
     lastStatus = status;
     lastErrText = attempt.error || '未知错误';
+    // 直连失败：目标站大概率 CORS 受限，无需再等代理逐个超时——但保持轮换让代理有机会兜底。
     // 非超时类明确 4xx（目标站直接拒绝）：不浪费代理轮换，提前失败
     if (status >= 400 && status < 500 && status !== 429) {
       netDebug(`[fetchViaProxies] ${status} 明确拒绝，停止轮换`);
       break;
+    }
+    // 超时类失败（目标站直连超时）：代理大概率也慢，缩短后续代理的超时预算
+    if (status === 0 && /超时|abort|Abort|timeout/i.test(attempt.error || '')) {
+      netDebug(`[fetchViaProxies] 直连超时，后续代理预算减半`);
+      timeoutMs = Math.max(5000, Math.floor(timeoutMs / 2));
     }
   }
 

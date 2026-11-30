@@ -6,8 +6,8 @@ import { logger, toAppError } from '@/types';
 
 /** 并发上限（架构 §3.4） */
 const SEARCH_CONCURRENCY = 6;
-/** 单源默认超时 */
-const DEFAULT_SOURCE_TIMEOUT_MS = 20000;
+/** 单源默认超时：收紧到 12s（含直连+代理轮换预算），避免死源拖住整轮搜索 */
+const DEFAULT_SOURCE_TIMEOUT_MS = 12000;
 
 /**
  * 一个源的搜索执行：buildSearchUrl → fetchViaProxies → 规则解析 → SearchBook[]。

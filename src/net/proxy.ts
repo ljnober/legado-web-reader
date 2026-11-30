@@ -128,3 +128,48 @@ export function expandProxyUrl(proxy: ProxyConfig, targetUrl: string): string {
 export function mkProxyError(message: string, url?: string, cause?: unknown) {
   return mkError('proxy', message, { url, cause });
 }
+
+// ---------------- 代理熔断器：失败代理进冷却黑名单，避免每源重复踩坑 ----------------
+
+/** 熔断冷却期（毫秒）：熔断后 3 分钟内不再尝试该代理 */
+const CIRCUIT_COOLDOWN_MS = 3 * 60 * 1000;
+/** 连续失败次数阈值：达到即熔断 */
+const CIRCUIT_FAIL_THRESHOLD = 2;
+
+/** 熔断状态表：proxyId → { fails, openUntil } */
+const circuitState = new Map<string, { fails: number; openUntil: number }>();
+
+/** 判断代理当前是否处于熔断冷却期 */
+export function isCircuitOpen(proxyId: string): boolean {
+  const st = circuitState.get(proxyId);
+  if (!st) return false;
+  if (st.openUntil > 0 && Date.now() >= st.openUntil) {
+    // 冷却期结束：半开（清零重新计数）
+    circuitState.delete(proxyId);
+    return false;
+  }
+  return st.openUntil > 0;
+}
+
+/** 记录代理成功：清空失败计数并关闭熔断 */
+export function markProxySuccess(proxyId: string): void {
+  circuitState.delete(proxyId);
+}
+
+/** 记录代理失败：连续失败达到阈值即熔断（进冷却期） */
+export function markProxyFailure(proxyId: string): void {
+  if (!proxyId || proxyId === 'direct') return; // 直连不熔断
+  const st = circuitState.get(proxyId) ?? { fails: 0, openUntil: 0 };
+  st.fails += 1;
+  if (st.fails >= CIRCUIT_FAIL_THRESHOLD) {
+    st.openUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+    st.fails = 0;
+    logger.warn(`[熔断] 代理 ${proxyId} 连续失败，冷却 ${CIRCUIT_COOLDOWN_MS / 1000}s`);
+  }
+  circuitState.set(proxyId, st);
+}
+
+/** 测试/诊断用：当前熔断中的代理 id 列表 */
+export function openCircuits(): string[] {
+  return [...circuitState.entries()].filter(([, st]) => st.openUntil > Date.now()).map(([id]) => id);
+}
