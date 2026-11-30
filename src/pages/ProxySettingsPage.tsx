@@ -5,32 +5,65 @@ import {
   AppBar,
   Box,
   Button,
+  Card,
+  CardContent,
   Chip,
   CircularProgress,
+  Divider,
+  FormControl,
   IconButton,
   List,
   ListItem,
   ListItemText,
+  MenuItem,
+  Select,
+  Stack,
   Switch,
   TextField,
   Toolbar,
   Tooltip,
   Typography,
 } from '@mui/material';
-import { ArrowBack, Refresh, Speed } from '@mui/icons-material';
+import { ArrowBack, Extension, Refresh, Speed } from '@mui/icons-material';
 import { useSettingsStore } from '@/store';
 import { toAppError, type ProxyConfig } from '@/types';
 import ErrorState from '@/components/ErrorState';
+import type { ExtensionProbeResult } from '@/net/types';
 
 /** 默认自定义代理模板（与架构文档 §3.2 net/proxy.ts 冻结值一致；本地定义避免静态依赖包 A） */
 const DEFAULT_CUSTOM_PROXY_TEMPLATE = 'https://corsproxy.io/?{{url}}';
+
+/** Allow CORS 扩展（Chrome 应用商店）安装链接 */
+const ALLOW_CORS_URL =
+  'https://chromewebstore.google.com/detail/allow-cors/nfommabkpincchfljfgedplbfimaipkn';
+
+/** fetchMode 三选项（value 与 settingsStore 冻结取值一致） */
+const FETCH_MODE_OPTIONS: { value: 'auto' | 'direct' | 'proxy'; label: string; hint: string }[] = [
+  {
+    value: 'direct',
+    label: '直连优先（推荐）',
+    hint: '信任扩展只直连，全部请求直发书源站（最快）',
+  },
+  {
+    value: 'auto',
+    label: '自动',
+    hint: '每次会话探测到扩展豁免才直连，否则走代理链',
+  },
+  {
+    value: 'proxy',
+    label: '仅代理',
+    hint: '旧行为：直连失败后按代理链轮换（适合未装扩展时）',
+  },
+];
 
 export default function ProxySettingsPage() {
   const navigate = useNavigate();
   const proxyList = useSettingsStore((s) => s.proxyList);
   const customProxyTemplate = useSettingsStore((s) => s.customProxyTemplate);
+  const fetchMode = useSettingsStore((s) => s.fetchMode);
   const setCustomProxyTemplate = useSettingsStore((s) => s.setCustomProxyTemplate);
   const setProxyList = useSettingsStore((s) => s.setProxyList);
+  const setFetchMode = useSettingsStore((s) => s.setFetchMode);
   const resetProxies = useSettingsStore((s) => s.resetProxies);
   const getProxyChain = useSettingsStore((s) => s.getProxyChain);
 
@@ -38,6 +71,8 @@ export default function ProxySettingsPage() {
   const [testing, setTesting] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<ExtensionProbeResult | null>(null);
 
   const runTest = async (proxy: ProxyConfig): Promise<void> => {
     setTesting(proxy.id);
@@ -66,6 +101,24 @@ export default function ProxySettingsPage() {
     }
     setLoadError(null);
     setCustomProxyTemplate(tpl);
+  };
+
+  /** 探测扩展 CORS 豁免（force=true 跳过缓存强制重探） */
+  const runProbe = async (): Promise<void> => {
+    setProbing(true);
+    try {
+      const { probeExtensionSupport } = await import('@/net/http');
+      const r = await probeExtensionSupport(true);
+      setProbeResult(r);
+    } catch (e) {
+      setProbeResult({
+        supported: false,
+        checkedAt: Date.now(),
+        detail: toAppError(e, 'proxy').message || '探测失败',
+      });
+    } finally {
+      setProbing(false);
+    }
   };
 
   return (
@@ -103,6 +156,73 @@ export default function ProxySettingsPage() {
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           所有网络书源请求都经代理链转发（公共代理在前，自定义在后），失败自动轮换下一个。纯前端无后端，代理可用性随网络环境变化。
         </Typography>
+
+        <Card variant="outlined" sx={{ mb: 3 }}>
+          <CardContent>
+            <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+              <Extension fontSize="small" />
+              <Typography variant="subtitle2" fontWeight={700}>
+                浏览器扩展 CORS 豁免（推荐）
+              </Typography>
+            </Stack>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              真实书源站全部不带 CORS 响应头，浏览器内直连会被拦截，公共代理又极不稳定。推荐安装
+              Allow CORS
+              类浏览器扩展（注入 ACAO 头获得豁免），安装后在扩展面板点击 Start 即可生效。
+            </Typography>
+            <Button
+              size="small"
+              href={ALLOW_CORS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              sx={{ mb: 1.5, alignSelf: 'flex-start' }}
+            >
+              打开 Chrome 商店安装页 ↗
+            </Button>
+            <Stack spacing={1}>
+              <Box>
+                <Button variant="outlined" size="small" onClick={() => void runProbe()} disabled={probing}>
+                  {probing ? <CircularProgress size={16} sx={{ mr: 1 }} /> : null}
+                  {probing ? '检测中…' : '检测直连连通性'}
+                </Button>
+              </Box>
+              {probeResult && (
+                <Typography
+                  variant="caption"
+                  sx={{ display: 'block', wordBreak: 'break-word', color: probeResult.supported ? 'success.main' : 'warning.main' }}
+                >
+                  {probeResult.supported ? '✓ ' : '✗ '}
+                  {probeResult.detail}
+                  {!probeResult.supported && '（请确认扩展已安装并点击 Start，再重新检测）'}
+                </Typography>
+              )}
+            </Stack>
+            <Divider sx={{ my: 2 }} />
+            <Typography variant="subtitle2" fontWeight={700} sx={{ mb: 0.5 }}>
+              抓取模式
+            </Typography>
+            <FormControl size="small" fullWidth>
+              <Select
+                labelId="fetch-mode-select"
+                value={fetchMode}
+                onChange={(e) => setFetchMode(e.target.value as 'auto' | 'direct' | 'proxy')}
+              >
+                {FETCH_MODE_OPTIONS.map((opt) => (
+                  <MenuItem key={opt.value} value={opt.value}>
+                    <Box>
+                      <Typography variant="body2" fontWeight={600}>
+                        {opt.label}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {opt.hint}
+                      </Typography>
+                    </Box>
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+          </CardContent>
+        </Card>
 
         <List disablePadding sx={{ mb: 3 }}>
           {proxyList.map((p) => {

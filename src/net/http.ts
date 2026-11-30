@@ -11,6 +11,7 @@ import {
   markProxyFailure,
 } from '@/net/proxy';
 import type {
+  ExtensionProbeResult,
   FetchViaProxyResult,
   FetchViaProxiesOptions,
   ProxyFetchOptions,
@@ -18,6 +19,13 @@ import type {
 } from '@/net/types';
 import { logger, mkError, toAppError } from '@/types';
 import type { AppError, ProxyAttempt, ProxyConfig } from '@/types';
+
+/** 动态引用 settingsStore 的最小类型形状（与 loadProxyChain 内同款，避免静态依赖包 B） */
+type SettingsStoreLike = {
+  useSettingsStore?: {
+    getState?: () => { fetchMode?: 'auto' | 'direct' | 'proxy' };
+  };
+};
 
 /** 进程内响应缓存 TTL（毫秒）：5 分钟 */
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -27,6 +35,10 @@ const DEFAULT_TIMEOUT_MS = 30000;
 const DIRECT_PROXY_ID = 'direct';
 /** 直连尝试展示名 */
 const DIRECT_PROXY_NAME = '直连';
+/** 扩展豁免探测：请求 URL（baidu.com 不带 ACAO 头，cors 模式能成功即说明豁免生效） */
+const PROBE_URL = 'https://www.baidu.com/';
+/** 扩展豁免探测：超时（毫秒） */
+const PROBE_TIMEOUT_MS = 5000;
 
 /** 进程内响应缓存：url+method+body 摘要 → 条目 */
 const responseCache = new Map<string, { status: number; body: string; cachedAt: number }>();
@@ -38,6 +50,84 @@ export let lastProxyId = DIRECT_PROXY_ID;
 let proxyChainLoaded = false;
 /** 进程内代理链缓存（loadProxyChain 失败时为 null → 回退 loadPublicProxies） */
 let cachedChain: ProxyConfig[] | null = null;
+/** 扩展豁免探测缓存：成功结果缓存整个会话；失败缓存 60s 后允许重探 */
+const PROBE_FAIL_RETRY_MS = 60 * 1000;
+let probeCache: ExtensionProbeResult | null = null;
+let probeInFlight: Promise<ExtensionProbeResult> | null = null;
+
+/** 读取当前 fetchMode（store 不可用时按 'auto'；沿用动态 import 模式避免静态依赖包 B） */
+async function readFetchMode(): Promise<'auto' | 'direct' | 'proxy'> {
+  try {
+    const mod = (await import('@/store/settingsStore')) as SettingsStoreLike;
+    const mode = mod.useSettingsStore?.getState?.().fetchMode;
+    return mode === 'direct' || mode === 'proxy' || mode === 'auto' ? mode : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+/**
+ * 探测浏览器扩展 CORS 豁免（如 Allow CORS）是否生效。
+ * 原理：baidu.com 不返回 ACAO 头，cors 模式下若能成功取回响应，说明请求未被 CORS 拦截 → 豁免已生效。
+ * 结果缓存：成功整个会话复用；失败 60s 后允许重探；并发调用共享同一 in-flight Promise。
+ */
+export async function probeExtensionSupport(force = false): Promise<ExtensionProbeResult> {
+  if (!force) {
+    const cached = probeCache;
+    if (cached) {
+      const valid =
+        cached.supported || Date.now() - cached.checkedAt < PROBE_FAIL_RETRY_MS;
+      if (valid) return cached;
+    }
+    if (probeInFlight) return probeInFlight;
+  } else {
+    probeCache = null;
+  }
+
+  const run = async (): Promise<ExtensionProbeResult> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    try {
+      const res = await fetch(PROBE_URL, {
+        method: 'HEAD',
+        mode: 'cors',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      // 拿到 HTTP 状态即说明响应已过 CORS 检查（无论状态码是多少）
+      const ok = typeof res.status === 'number' && res.status > 0;
+      const result: ExtensionProbeResult = ok
+        ? {
+            supported: true,
+            checkedAt: Date.now(),
+            detail: '检测到 CORS 豁免（直连可用）',
+          }
+        : {
+            supported: false,
+            checkedAt: Date.now(),
+            detail: '直连被 CORS 拦截，需安装 Allow CORS 类扩展',
+          };
+      probeCache = result;
+      return result;
+    } catch (e) {
+      // TypeError=被 CORS 拦截；AbortError=5s 超时；其余=网络异常 —— 均视为未豁免
+      const reason = e instanceof Error ? e.name : String(e);
+      const result: ExtensionProbeResult = {
+        supported: false,
+        checkedAt: Date.now(),
+        detail: `直连被 CORS 拦截，需安装 Allow CORS 类扩展（原因：${reason || '未知'}）`,
+      };
+      probeCache = result;
+      return result;
+    } finally {
+      clearTimeout(timer);
+      probeInFlight = null;
+    }
+  };
+
+  probeInFlight = run();
+  return probeInFlight;
+}
 
 /** 网络层调试日志：DEBUG_NET 常量开启或 Vite dev 模式输出 */
 function netDebug(...args: unknown[]): void {
@@ -212,7 +302,19 @@ export async function fetchViaProxies(
     }
     return true;
   });
-  const candidates: (ProxyConfig | null)[] = [null, ...chain]; // null = 直连
+
+  // 2.5 直连优先判定：fetchMode=direct 信任扩展只直连；auto 且探测到豁免也只直连；
+  // proxy 或 auto 未豁免 → 维持原 [直连, ...代理链] 行为不变
+  const fetchMode = await readFetchMode();
+  let candidates: (ProxyConfig | null)[] = [null, ...chain]; // null = 直连
+  if (fetchMode === 'direct') {
+    candidates = [null];
+    netDebug('[fetchViaProxies] fetchMode=direct：仅直连（跳过代理链）');
+  } else if (fetchMode === 'auto' && (await probeExtensionSupport()).supported) {
+    candidates = [null];
+    netDebug('[fetchViaProxies] fetchMode=auto 且探测到扩展豁免：仅直连');
+  }
+
   const attempts: ProxyAttempt[] = [];
   const startedAt = Date.now();
   let lastStatus = 0;

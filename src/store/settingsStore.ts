@@ -16,6 +16,8 @@ import type { SettingsState } from '@/store/types';
 export const LS_READ_KEY = 'read';
 export const LS_PROXY_LIST_KEY = 'proxyList';
 export const LS_CUSTOM_PROXY_TEMPLATE_KEY = 'customProxyTemplate';
+/** 抓取模式（auto=探测到扩展豁免才直连 / direct=直连优先 / proxy=仅代理） */
+export const LS_FETCH_MODE_KEY = 'fetchMode';
 
 /** 内置公共代理兜底表（与包 A net/proxy.ts FALLBACK_PUBLIC_PROXIES 同源；此处仅做展示默认值） */
 export const BUILTIN_PROXY_TEMPLATES: { template: string; name: string }[] = [
@@ -35,6 +37,20 @@ export const DEFAULT_PROXY_LIST: ProxyConfig[] = BUILTIN_PROXY_TEMPLATES.map((p,
 }));
 
 export const DEFAULT_CUSTOM_PROXY_TEMPLATE = 'https://corsproxy.io/?{{url}}';
+
+/** fetchMode 合法值（fetchMode 取值仅限这三者） */
+export type FetchModeValue = 'auto' | 'direct' | 'proxy';
+export const DEFAULT_FETCH_MODE: FetchModeValue = 'auto';
+
+/** fetchMode 兜底校验（历史 LS 脏数据 → auto） */
+function sanitizeFetchMode(raw: unknown): FetchModeValue {
+  return raw === 'direct' || raw === 'proxy' || raw === 'auto' ? raw : DEFAULT_FETCH_MODE;
+}
+
+/** 模块加载时从 localStorage 读初始 fetchMode */
+function initialFetchMode(): FetchModeValue {
+  return sanitizeFetchMode(lsGet(LS_FETCH_MODE_KEY, DEFAULT_FETCH_MODE));
+}
 
 /** ReadConfig 深度合并兜底（历史 localStorage 可能缺新字段） */
 function sanitizeReadConfig(raw: unknown): ReadConfig {
@@ -99,10 +115,20 @@ function initialProxyList(): ProxyConfig[] {
   return base;
 }
 
-export const useSettingsStore = create<SettingsState>()((set, get) => ({
+/**
+ * settingsStore 实际状态类型：冻结 SettingsState + 本次新增 fetchMode。
+ * （store/types.ts 为冻结接口，新增字段在此局部扩展，保持原接口不动）
+ */
+export type SettingsStateWithFetchMode = SettingsState & {
+  fetchMode: FetchModeValue;
+  setFetchMode: (mode: FetchModeValue) => void;
+};
+
+export const useSettingsStore = create<SettingsStateWithFetchMode>()((set, get) => ({
   read: initialReadConfig(),
   proxyList: initialProxyList(),
   customProxyTemplate: lsGet(LS_CUSTOM_PROXY_TEMPLATE_KEY, DEFAULT_CUSTOM_PROXY_TEMPLATE),
+  fetchMode: initialFetchMode(),
 
   /** 阅读设置全字段 Setter（立即持久化） */
   setRead: (patch) => {
@@ -141,6 +167,13 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
     }
     set({ proxyList: list });
     lsSetJSON(LS_PROXY_LIST_KEY, list);
+  },
+
+  /** 抓取模式 Setter（立即持久化，风格与 setCustomProxyTemplate 一致） */
+  setFetchMode: (mode: FetchModeValue) => {
+    const next = sanitizeFetchMode(mode);
+    set({ fetchMode: next });
+    lsSet(LS_FETCH_MODE_KEY, next);
   },
 
   /**

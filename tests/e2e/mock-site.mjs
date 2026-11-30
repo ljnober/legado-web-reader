@@ -1,6 +1,8 @@
 // ============ E2E mock 书源站：纯 node http 服务，端口 9814，全响应带 CORS 头 ============
 // 覆盖完整链路：searchUrl → bookUrl(详情) → tocUrl(目录) → contentUrl(正文)。
 // 供 Playwright globalSetup spawn（写 pid 文件），globalTeardown 按 pid 杀掉。
+// /nocors/ 前缀路由族（90-real-net.spec.ts 专用）：镜像既有路由的响应内容，
+// 但【不带任何 Access-Control-* 头】且 OPTIONS 预检返回 405 —— 模拟真实书源站的 CORS 受限拓扑。
 
 import http from 'node:http';
 
@@ -13,12 +15,15 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': '*',
 };
 
-/** 书目数据：q 含"剑"返回 2 本，否则 1 本（剑来） */
-function searchList(q) {
+/**
+ * 书目数据：q 含"剑"返回 2 本，否则 1 本（剑来）。
+ * prefix 用于 /nocors/ 镜像族：书链指向同前缀路由保持全链路无 CORS（默认空串 = 既有行为不变）。
+ */
+function searchList(q, prefix = '') {
   const jianlai = {
     name: '剑来',
     author: '烽火戏诸侯',
-    bookUrl: 'http://127.0.0.1:9814/book/1',
+    bookUrl: `http://127.0.0.1:9814${prefix}/book/1`,
     cover: '',
     kind: '玄幻',
     last: '第八百章 落魄山',
@@ -27,7 +32,7 @@ function searchList(q) {
   const xuezhong = {
     name: '雪中悍刀行',
     author: '烽火戏诸侯',
-    bookUrl: 'http://127.0.0.1:9814/book/2',
+    bookUrl: `http://127.0.0.1:9814${prefix}/book/2`,
     cover: '',
     kind: '武侠',
     last: '第五十章 北凉',
@@ -37,8 +42,8 @@ function searchList(q) {
   return [jianlai];
 }
 
-/** 目录数据：每本书 5 章 */
-function tocList(bookId) {
+/** 目录数据：每本书 5 章（prefix 同 searchList，默认空串 = 既有行为不变） */
+function tocList(bookId, prefix = '') {
   const titles = [
     '第一章 试炼',
     '第二章 入山',
@@ -48,7 +53,7 @@ function tocList(bookId) {
   ];
   return titles.map((title, i) => ({
     title,
-    url: `http://127.0.0.1:9814/content/${bookId}/${i + 1}`,
+    url: `http://127.0.0.1:9814${prefix}/content/${bookId}/${i + 1}`,
   }));
 }
 
@@ -58,8 +63,8 @@ function tocList(bookId) {
  * 不像 search.ts 会嗅探 JSON —— JSON 目录数据在当前实现下解析不了（src bug，见测试报告），
  * 故 mock 站目录返回 HTML。
  */
-function tocHtml(bookId) {
-  const items = tocList(bookId)
+function tocHtml(bookId, prefix = '') {
+  const items = tocList(bookId, prefix)
     .map((c) => `    <li><a href="${c.url}">${c.title}</a></li>`)
     .join('\n');
   return [
@@ -87,8 +92,8 @@ function contentHtml(bookId, ch) {
   ].join('\n');
 }
 
-/** 书籍详情 JSON */
-function bookInfo(bookId) {
+/** 书籍详情 JSON（prefix 同 searchList：tocUrl 指向同前缀路由，默认空串 = 既有行为不变） */
+function bookInfo(bookId, prefix = '') {
   if (String(bookId) === '2') {
     return {
       name: '雪中悍刀行',
@@ -96,7 +101,7 @@ function bookInfo(bookId) {
       kind: '武侠',
       intro: '天下风雪出北凉，北凉刀，敢死敢战，不负天下。（详情页）',
       cover: '',
-      tocUrl: 'http://127.0.0.1:9814/toc/2',
+      tocUrl: `http://127.0.0.1:9814${prefix}/toc/2`,
     };
   }
   return {
@@ -106,26 +111,24 @@ function bookInfo(bookId) {
     intro:
       '大千世界，无奇不有。我陈平安，唯有一剑，可搬山、断江、倒海、降妖、镇魔、敕神、摘星、摧城、开天！（详情页）',
     cover: '',
-    tocUrl: 'http://127.0.0.1:9814/toc/1',
+    tocUrl: `http://127.0.0.1:9814${prefix}/toc/1`,
   };
 }
 
-/** 统一 JSON 应答 */
-function sendJson(res, payload, status = 200) {
+/** 统一 JSON 应答（cors=false 时不带任何 Access-Control-* 头，供 /nocors/ 镜像族使用） */
+function sendJson(res, payload, status = 200, cors = true) {
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    ...CORS_HEADERS,
-  });
+  const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+  if (cors) Object.assign(headers, CORS_HEADERS);
+  res.writeHead(status, headers);
   res.end(body);
 }
 
-/** 统一 HTML 应答 */
-function sendHtml(res, html, status = 200) {
-  res.writeHead(status, {
-    'Content-Type': 'text/html; charset=utf-8',
-    ...CORS_HEADERS,
-  });
+/** 统一 HTML 应答（cors=false 时不带任何 Access-Control-* 头，供 /nocors/ 镜像族使用） */
+function sendHtml(res, html, status = 200, cors = true) {
+  const headers = { 'Content-Type': 'text/html; charset=utf-8' };
+  if (cors) Object.assign(headers, CORS_HEADERS);
+  res.writeHead(status, headers);
   res.end(html);
 }
 
@@ -133,8 +136,8 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
   const path = url.pathname;
 
-  // CORS 预检
-  if (req.method === 'OPTIONS') {
+  // CORS 预检（/nocors/ 前缀除外 —— 真实书源站不处理预检，由下方 nocors 分支返回 405）
+  if (req.method === 'OPTIONS' && !path.startsWith('/nocors/')) {
     res.writeHead(204, CORS_HEADERS);
     res.end();
     return;
@@ -172,6 +175,46 @@ const server = http.createServer((req, res) => {
   if (contentMatch) {
     sendHtml(res, contentHtml(contentMatch[1], contentMatch[2]));
     return;
+  }
+
+  // ============ 无 CORS 端点：/nocors/...（模拟真实书源站，90-real-net.spec.ts 使用）============
+  // 内容与对应 CORS 路由完全一致（含数据内链全部指向 /nocors/ 前缀），
+  // 但响应【不带任何 Access-Control-* 头】；OPTIONS 预检返回 405 且无预检头 → 浏览器预检必失败。
+  if (path.startsWith('/nocors/')) {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Method Not Allowed');
+      return;
+    }
+    // 无 CORS 健康检查（诊断用：node 侧可直连验证 nocors 路由可达）
+    if (path === '/nocors/healthz') {
+      sendJson(res, { ok: true }, 200, false);
+      return;
+    }
+    // 搜索：/nocors/search?q=xxx&page=1（镜像 /search）
+    if (path === '/nocors/search') {
+      const q = url.searchParams.get('q') ?? '';
+      sendJson(res, { data: { list: searchList(q, '/nocors') } }, 200, false);
+      return;
+    }
+    // 书籍详情：/nocors/book/:id（镜像 /book/:id）
+    const nocorsBookMatch = path.match(/^\/nocors\/book\/(\d+)$/);
+    if (nocorsBookMatch) {
+      sendJson(res, bookInfo(nocorsBookMatch[1], '/nocors'), 200, false);
+      return;
+    }
+    // 目录：/nocors/toc/:id（镜像 /toc/:id）
+    const nocorsTocMatch = path.match(/^\/nocors\/toc\/(\d+)$/);
+    if (nocorsTocMatch) {
+      sendHtml(res, tocHtml(nocorsTocMatch[1], '/nocors'), 200, false);
+      return;
+    }
+    // 正文：/nocors/content/:bookId/:ch（镜像 /content/:bookId/:ch）
+    const nocorsContentMatch = path.match(/^\/nocors\/content\/(\d+)\/(\d+)$/);
+    if (nocorsContentMatch) {
+      sendHtml(res, contentHtml(nocorsContentMatch[1], nocorsContentMatch[2]), 200, false);
+      return;
+    }
   }
 
   sendJson(res, { error: 'not found', path }, 404);
