@@ -48,13 +48,3 @@ export interface TestProxyResult {
   detail: string;
   ms: number;
 }
-
-/** 浏览器扩展 CORS 豁免探测结果（probeExtensionSupport 用） */
-export interface ExtensionProbeResult {
-  /** true = 扩展已生效，浏览器内 fetch 可直连任意书源站 */
-  supported: boolean;
-  /** 本次探测完成时间戳（ms） */
-  checkedAt: number;
-  /** 人类可读的结果说明（成功/失败原因） */
-  detail: string;
-}

@@ -5,10 +5,10 @@
 // 把真实拓扑补进 E2E：
 //   13. 默认上下文（无豁免）→ 导入 /nocors/ 书源搜索 → 拿不到结果 + requestfailed = CORS 拦截
 //       （复现"E2E 全绿但真实环境不可用"的根因；探测/代理出网全部就地 abort 保持密闭）
-//   14. 独立浏览器实例 --disable-web-security（模拟 CORS 豁免扩展）+ fetchMode=direct
-//       → 同一链路全通（与用户真实形态一致：扩展豁免 + 直连优先）
-//   15. 豁免实例 + lw:fetchMode=direct → 四个公共代理域名拦截计数为 0（直连优先不碰死代理）
+//   14. 独立浏览器实例 --disable-web-security（模拟浏览器放行跨域）→ 同一链路全通
+//   15. 豁免实例 → 四个公共代理域名拦截计数为 0（直连成功即返回，不轮换代理链）
 // 13 走默认浏览器实例（新 context 全新存储），14/15 走 describe 内独立豁免 browser 实例。
+// 网络层已固定为「直连 → 公共代理 → Worker」，不再有 fetchMode / 扩展探测分支。
 
 import { expect, test as baseTest, type Browser, type BrowserContext, type Page, type Route } from '@playwright/test';
 import {
@@ -24,33 +24,23 @@ import {
 /** 豁免浏览器 launch 参数：等价 CORS 豁免扩展的放行效果（launch 级参数，须独立 browser 实例） */
 const EXEMPT_LAUNCH_ARGS = ['--disable-web-security'];
 
-/**
- * fetchMode 直连优先的 LS 预设（对齐 settingsStore 实测实现）：
- * - 键：LS_FETCH_MODE_KEY='fetchMode' + LS_PREFIX='lw:' → 'lw:fetchMode'
- * - 值：lsSet 原样字符串存储（src/types/common.ts setItem 直存，无 JSON 序列化）→ 裸字符串 'direct'
- * - 模块加载时 initialFetchMode() 读 LS 初始值，页面加载前预设即生效，无需操作 UI
- */
-const FETCH_MODE_DIRECT_LS = { key: 'lw:fetchMode', value: 'direct' } as const;
-
-/** 直连优先断言覆盖的四个公共代理域名（契约指定：fetchViaProxies 代理链轮换的出网目标） */
+/** 直连成功断言覆盖的四个公共代理域名（契约指定：fetchViaProxies 代理链轮换的出网目标） */
 const PUBLIC_PROXY_DOMAIN_RE = /allorigins\.win|codetabs\.com|cors\.lol|corsproxy\.io/;
 
 /**
  * 用例 13 专用：无豁免环境的出网拦截（保持用例密闭，不跑真实外网）。
- * fetchMode 默认 'auto' → fetchViaProxies 会先探测 https://www.baidu.com/（豁免探测，
- * 真实外网且防火墙下最长挂 5s），失败后按代理链轮换（内置链含 thingproxy.freeboard.io，
- * 不在四域名正则内）。两者全部就地 abort：瞬时失败、零外网依赖，
+ * 链路固定为直连 → 代理链轮换，代理出网全部就地 abort：瞬时失败、零外网依赖，
  * 且不改变"直连被 CORS 拦截"这一被测事实。
  */
 function blockExternalNetwork(page: Page): void {
-  void page.route(/www\.baidu\.com/, (route: Route) => void route.abort());
-  void page.route(/allorigins\.win|codetabs\.com|cors\.lol|corsproxy\.io|thingproxy\.freeboard\.io/, (route: Route) => void route.abort());
+  // workers.nober.cn 为内置默认 Worker（链尾兜底），同样就地 abort 保持用例密闭
+  void page.route(/allorigins\.win|codetabs\.com|cors\.lol|corsproxy\.io|thingproxy\.freeboard\.io|workers\.nober\.cn/, (route: Route) => void route.abort());
 }
 
 /**
  * 用例 15 专用：对四个公共代理域名的请求就地 abort 并计数。
- * 计数即"碰没碰公共代理"的断言依据（fetchMode=direct 时必须为 0；
- * fetchMode=direct 在 fetchViaProxies 内短路为仅直连，探测与代理链均不触发）。
+ * 计数即"碰没碰公共代理"的断言依据（直连成功时必须为 0；
+ * fetchViaProxies 直连命中即返回，不会轮换代理链）。
  */
 function countPublicProxyHits(page: Page): { count: () => number } {
   const state = { n: 0 };
@@ -59,13 +49,6 @@ function countPublicProxyHits(page: Page): { count: () => number } {
     void route.abort();
   });
   return { count: () => state.n };
-}
-
-/** 在页面加载前预设 lw:fetchMode='direct'（裸字符串，见 FETCH_MODE_DIRECT_LS 注释） */
-async function presetFetchModeDirect(page: Page): Promise<void> {
-  await page.addInitScript(({ key, value }) => {
-    window.localStorage.setItem(key, value);
-  }, FETCH_MODE_DIRECT_LS);
 }
 
 /** /nocors/ 形态书源 JSON（rule 与 fixtures/mock-source.json 同构，仅 searchUrl/bookSourceUrl 前缀不同） */
@@ -122,8 +105,8 @@ baseTest('真实拓扑-无豁免：/nocors/ 书源搜索必失败（requestfaile
   const collector = new ConsoleCollector();
   collector.attach(page);
 
-  // 无豁免时 fetchMode 默认 auto：直连失败 → baidu 豁免探测 → 代理链轮换。
-  // 探测/代理出网就地 abort：免真实外网依赖（瞬时失败），不改变被测的 CORS 拦截事实
+  // 无豁免时：直连被 CORS 拦截 → 代理链轮换。
+  // 代理出网就地 abort：免真实外网依赖（瞬时失败），不改变被测的 CORS 拦截事实
   blockExternalNetwork(page);
 
   // 导入指向 /nocors/ 的书源（真实 UI 流程）
@@ -184,10 +167,8 @@ baseTest.describe('真实拓扑-豁免（--disable-web-security 独立 browser �
   // --- 用例 14：豁免后全链路（导入 → 搜索 → 详情 → 进书 → 正文上屏） ---
   baseTest('真实拓扑-豁免：/nocors/ 书源搜索出结果、进书读到正文（全链路可用）', async ({}, testInfo) => {
     const collector = new ConsoleCollector();
-    // 预设 lw:fetchMode='direct'：豁免实例内 auto 模式会探测 baidu.com（真实外网不密闭），
-    // direct 短路跳过探测且与用户真实形态一致（扩展豁免 + 设置页推荐的直连优先）
+    // 豁免实例内直连不被 CORS 拦截 → fetchViaProxies 直连即成功返回，不会轮换代理链
     const page14 = await exemptContext.newPage();
-    await presetFetchModeDirect(page14);
     await importSourceViaUi(page14, nocorsSourceJson());
     await expectSourceVisible(page14, 'NoCors真实拓扑源');
     collector.attach(page14);
@@ -226,15 +207,12 @@ baseTest.describe('真实拓扑-豁免（--disable-web-security 独立 browser �
     await page14.close();
   });
 
-  // --- 用例 15：直连优先不碰死代理（lw:fetchMode=direct） ---
-  baseTest('真实拓扑-豁免：fetchMode=direct 搜索成功且四个公共代理域名拦截计数为 0', async ({}, testInfo) => {
+  // --- 用例 15：直连成功即返回，不碰公共代理链 ---
+  baseTest('真实拓扑-豁免：直连搜索成功且四个公共代理域名拦截计数为 0', async ({}, testInfo) => {
     const collector = new ConsoleCollector();
     // 新 page：与用例 14 共享豁免 context（书源已在 IndexedDB，跨 page 保留）
     const page = await exemptContext.newPage();
     collector.attach(page);
-
-    // 预设 lw:fetchMode='direct'（裸字符串存储，页面加载前生效，绕开 UI 直测网络层行为）
-    await presetFetchModeDirect(page);
 
     // 四个公共代理域名拦截计数器（fetchViaProxies 若走代理链必被拦下并计数）
     const proxyCounter = countPublicProxyHits(page);
@@ -245,10 +223,10 @@ baseTest.describe('真实拓扑-豁免（--disable-web-security 独立 browser �
     // --- 断言 1：搜索成功（结果卡片出现） ---
     await expect(page.locator('.MuiListItem-root').filter({ hasText: '剑来' }).first()).toBeVisible({ timeout: 15_000 });
 
-    // --- 断言 2：四个公共代理域名拦截计数为 0（fetchMode=direct 短路为仅直连，不轮换代理链） ---
+    // --- 断言 2：四个公共代理域名拦截计数为 0（直连成功即返回，不轮换代理链） ---
     expect(
       proxyCounter.count(),
-      'fetchMode=direct 时不应有任何公共代理域名请求（allorigins.win/codetabs.com/cors.lol/corsproxy.io）',
+      '直连成功时不应有任何公共代理域名请求（allorigins.win/codetabs.com/cors.lol/corsproxy.io）',
     ).toBe(0);
 
     collector.dump(testInfo);

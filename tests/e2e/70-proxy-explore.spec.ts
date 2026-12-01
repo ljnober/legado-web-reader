@@ -97,10 +97,10 @@ test('Worker 代理：保存地址后进入代理链并在 reload 后保持，�
   await expect(page.getByPlaceholder('https://xxx.workers.dev/?url={{url}}'))
     .toHaveValue('https://worker.example.com?url={{url}}', { timeout: 15_000 });
 
-  // 恢复默认同时清空 Worker 代理
+  // 恢复默认 → Worker 回到内置地址（不再是空）
   await page.getByRole('button', { name: '恢复默认' }).first().click();
-  const cleared = await page.evaluate(() => localStorage.getItem('lw:workerProxyTemplate'));
-  expect(cleared).toBe('');
+  const restored = await page.evaluate(() => localStorage.getItem('lw:workerProxyTemplate'));
+  expect(restored).toBe('https://workers.nober.cn/?url={{url}}');
 
   collector.dump(testInfo);
 });

@@ -25,7 +25,10 @@ type TabKey = 'url' | 'text' | 'file';
 
 const HELPER =
   '支持 legado 书源 JSON：单个对象、数组、或多个对象拼接；URL 需直链（http/https）。' +
-  '大体积书源合集（几 MB 以上）建议先下载到本地再用「本地文件」导入，更快更稳。';
+  '导入自动去重（按 URL）并剔除空条目，大合集无需预处理；若站点跨越境慢，可用「本地文件」导入。';
+
+/** 结果列表最多展示的条数：避免大合集几千条 DOM 把页面卡死 */
+const RESULT_LIST_LIMIT = 20;
 
 /** 把导入结果汇总成简短文案 */
 function summarize(results: SourceImportResult[]): { okCount: number; failCount: number; firstError: string } {
@@ -108,6 +111,8 @@ export default function ImportSourceDialog({ open, onClose }: { open: boolean; o
   };
 
   const sum = result ? summarize(result) : null;
+  // 真实统计来自 store（含去重/去空），仅在本次导入产生结果时展示
+  const detail = useSourceStore((s) => s.lastImportResult);
 
   return (
     <Dialog open={open} onClose={busy ? undefined : close} fullWidth maxWidth="sm">
@@ -170,7 +175,9 @@ export default function ImportSourceDialog({ open, onClose }: { open: boolean; o
           <Box sx={{ mt: 2 }}>
             {sum.okCount > 0 && (
               <Alert severity="success" icon={<CheckCircle fontSize="inherit" />}>
-                成功导入 {sum.okCount} 个书源
+                {detail && (detail.duplicates || detail.invalid || detail.raw !== detail.valid)
+                  ? `已导入 ${detail.added} 个新书源${detail.updated ? `、更新 ${detail.updated} 个` : ''}（原始 ${detail.raw} 条，自动去重 ${detail.duplicates} 条、剔除空条目 ${detail.invalid} 条）`
+                  : `成功导入 ${sum.okCount} 个书源`}
               </Alert>
             )}
             {sum.failCount > 0 && (
@@ -179,18 +186,26 @@ export default function ImportSourceDialog({ open, onClose }: { open: boolean; o
               </Alert>
             )}
             {result && result.length > 1 && result.some((r) => r.ok && r.source) && (
-              <List dense sx={{ mt: 1, maxHeight: 200, overflow: 'auto' }}>
-                {result
-                  .filter((r) => r.ok && r.source)
-                  .map((r) => (
-                    <ListItem key={r.source!.bookSourceUrl} disableGutters>
-                      <ListItemIcon sx={{ minWidth: 32 }}>
-                        <Link fontSize="small" />
-                      </ListItemIcon>
-                      <ListItemText primary={r.source!.bookSourceName} secondary={r.source!.bookSourceUrl} />
-                    </ListItem>
-                  ))}
-              </List>
+              <Box>
+                <List dense sx={{ mt: 1, maxHeight: 200, overflow: 'auto' }}>
+                  {result
+                    .filter((r) => r.ok && r.source)
+                    .slice(0, RESULT_LIST_LIMIT)
+                    .map((r) => (
+                      <ListItem key={r.source!.bookSourceUrl} disableGutters>
+                        <ListItemIcon sx={{ minWidth: 32 }}>
+                          <Link fontSize="small" />
+                        </ListItemIcon>
+                        <ListItemText primary={r.source!.bookSourceName} secondary={r.source!.bookSourceUrl} />
+                      </ListItem>
+                    ))}
+                </List>
+                {sum.okCount > RESULT_LIST_LIMIT && (
+                  <Typography variant="caption" color="text.secondary">
+                    仅显示前 {RESULT_LIST_LIMIT} 个，其余 {sum.okCount - RESULT_LIST_LIMIT} 个已导入到书源列表
+                  </Typography>
+                )}
+              </Box>
             )}
           </Box>
         )}

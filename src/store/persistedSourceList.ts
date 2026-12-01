@@ -11,42 +11,83 @@ export interface MigrateResult {
   errors: AppError[];
 }
 
+/** 解码统计：让 UI 如实展示「去重/去空」发生了什么，而不是笼统的「成功 N 个」 */
+export interface DecodeStats {
+  /** 原始条目数（解析出的对象总数，含重复/无效） */
+  raw: number;
+  /** 去重后有效条目数 */
+  valid: number;
+  /** 按 bookSourceUrl 去重丢弃的重复条目数 */
+  duplicates: number;
+  /** 空对象/缺 bookSourceUrl 被剔除的条目数 */
+  invalid: number;
+}
+
+/** 带统计的解码结果 */
+export interface DecodeResult {
+  sources: BookSource[];
+  errors: AppError[];
+  stats: DecodeStats;
+}
+
 /**
  * 书源 JSON 数组解码：JSON.parse 单对象 / 数组 / 多对象裸拼接（`}{` 边界切分 + JSON fix）。
  * JSON fix：裸拼接对象间无逗号 → 正则插补逗号后重试整体解析。
  */
-export function decodeSourceList(text: string): { sources: BookSource[]; errors: AppError[] } {
+export function decodeSourceList(text: string): DecodeResult {
   const errors: AppError[] = [];
   const trimmed = text.trim();
-  if (!trimmed) return { sources: [], errors };
+  if (!trimmed) return { sources: [], errors, stats: { raw: 0, valid: 0, duplicates: 0, invalid: 0 } };
+
+  let raw = 0;
+  let invalid = 0;
+  let sources: BookSource[] = [];
 
   // 1) 直接整体解析
   const direct = tryParseCandidates(trimmed);
-  if (direct.ok) return { sources: normalizeSourceList(direct.value, errors), errors };
-
-  // 2) 多对象裸拼接：对象间边界（} 后跟空白 + {）插补逗号，外层补 [ ]
-  const fixed = `[${trimmed.replace(/\}\s*\{/g, '},{')}]`;
-  const fixedResult = tryParseCandidates(fixed);
-  if (fixedResult.ok) return { sources: normalizeSourceList(fixedResult.value, errors), errors };
-
-  // 3) 整体解析失败 → 按平衡大括号逐段截取（容错截断/夹杂文本）
-  const chunks = splitBalancedObjects(trimmed);
-  let recovered = 0;
-  const sources: BookSource[] = [];
-  for (const chunk of chunks) {
-    const r = tryParseCandidates(chunk);
-    if (r.ok) {
-      const list = normalizeSourceList(r.value, errors);
-      sources.push(...list);
-      recovered += 1;
+  if (direct.ok) {
+    const r = normalizeSourceList(direct.value, errors);
+    sources = r.sources; raw = r.raw; invalid = r.invalid;
+  } else {
+    // 2) 多对象裸拼接：对象间边界（} 后跟空白 + {）插补逗号，外层补 [ ]
+    const fixed = `[${trimmed.replace(/\}\s*\{/g, '},{')}]`;
+    const fixedResult = tryParseCandidates(fixed);
+    if (fixedResult.ok) {
+      const r = normalizeSourceList(fixedResult.value, errors);
+      sources = r.sources; raw = r.raw; invalid = r.invalid;
+    } else {
+      // 3) 整体解析失败 → 按平衡大括号逐段截取（容错截断/夹杂文本）
+      const chunks = splitBalancedObjects(trimmed);
+      let recovered = 0;
+      for (const chunk of chunks) {
+        const r = tryParseCandidates(chunk);
+        if (r.ok) {
+          const n = normalizeSourceList(r.value, errors);
+          sources.push(...n.sources); raw += n.raw; invalid += n.invalid;
+          recovered += 1;
+        }
+      }
+      if (recovered === 0) {
+        errors.push(mkError('parse', `书源 JSON 解析失败（已尝试整体/拼接修复/分段截取）: ${direct.error}`));
+      } else {
+        logger.info(`decodeSourceList: 分段截取恢复 ${recovered} 段`);
+      }
     }
   }
-  if (recovered === 0) {
-    errors.push(mkError('parse', `书源 JSON 解析失败（已尝试整体/拼接修复/分段截取）: ${direct.error}`));
-  } else {
-    logger.info(`decodeSourceList: 分段截取恢复 ${recovered} 段`);
+
+  // 规则内置：按 bookSourceUrl 去重（保留先出现者），统计丢弃的重复数。
+  // 这样大合集（如 3907 条的 aoaostar）进来即收敛成唯一源，UI 数字与实际库一致。
+  const seen = new Set<string>();
+  const deduped: BookSource[] = [];
+  let duplicates = 0;
+  for (const s of sources) {
+    if (seen.has(s.bookSourceUrl)) { duplicates += 1; continue; }
+    seen.add(s.bookSourceUrl);
+    deduped.push(s);
   }
-  return { sources, errors };
+  const stats: DecodeStats = { raw, valid: deduped.length, duplicates, invalid };
+  logger.info(`decodeSourceList: 原始 ${raw} → 有效 ${stats.valid}（去重 ${duplicates} / 去空 ${invalid}）`);
+  return { sources: deduped, errors, stats };
 }
 
 /** 依次尝试原始 / 逗号修复形态的 JSON.parse */
@@ -95,16 +136,18 @@ function splitBalancedObjects(text: string): string[] {
   return chunks;
 }
 
-/** 解析结果规整为 BookSource[]：数组装单对象，剔除非书源对象并计数 */
-function normalizeSourceList(value: unknown, errors: AppError[]): BookSource[] {
+/** 解析结果规整为 BookSource[]：数组装单对象，剔除非书源对象并计数。
+ *  空条目属正常噪声（书源合集常见），只计入 stats.invalid，不再塞进 errors 误报为"导入失败"。 */
+function normalizeSourceList(value: unknown, _errors: AppError[]): { sources: BookSource[]; raw: number; invalid: number } {
   const arr: unknown[] = Array.isArray(value) ? value : [value];
   const out: BookSource[] = [];
+  let invalid = 0;
   for (const item of arr) {
     const s = normalizeSource(item);
     if (s) out.push(s);
-    else errors.push(mkError('parse', '跳过非书源对象（缺 bookSourceUrl）'));
+    else invalid += 1;
   }
-  return out;
+  return { sources: out, raw: arr.length, invalid };
 }
 
 /** 单对象 → BookSource：已知字段显式拷贝 + extra 原样保留（P2 预留点） */

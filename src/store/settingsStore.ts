@@ -16,10 +16,10 @@ import type { SettingsState } from '@/store/types';
 export const LS_READ_KEY = 'read';
 export const LS_PROXY_LIST_KEY = 'proxyList';
 export const LS_CUSTOM_PROXY_TEMPLATE_KEY = 'customProxyTemplate';
-/** 抓取模式（auto=探测到扩展豁免才直连 / direct=直连优先 / proxy=仅代理） */
-export const LS_FETCH_MODE_KEY = 'fetchMode';
 /** Cloudflare Worker 纯转发代理模板（留空则不加入代理链） */
 export const LS_WORKER_PROXY_KEY = 'workerProxyTemplate';
+/** 内置默认 Worker 代理（自有域名，开箱即用；排在代理链尾，仅直连失败才用到） */
+export const DEFAULT_WORKER_PROXY_TEMPLATE = 'https://workers.nober.cn/?url={{url}}';
 
 /** 内置公共代理兜底表（与包 A net/proxy.ts FALLBACK_PUBLIC_PROXIES 同源；此处仅做展示默认值） */
 export const BUILTIN_PROXY_TEMPLATES: { template: string; name: string }[] = [
@@ -41,20 +41,6 @@ export const DEFAULT_PROXY_LIST: ProxyConfig[] = BUILTIN_PROXY_TEMPLATES.map((p,
 
 export const DEFAULT_CUSTOM_PROXY_TEMPLATE = 'https://corsproxy.io/?{{url}}';
 
-/** fetchMode 合法值（fetchMode 取值仅限这三者） */
-export type FetchModeValue = 'auto' | 'direct' | 'proxy';
-export const DEFAULT_FETCH_MODE: FetchModeValue = 'auto';
-
-/** fetchMode 兜底校验（历史 LS 脏数据 → auto） */
-function sanitizeFetchMode(raw: unknown): FetchModeValue {
-  return raw === 'direct' || raw === 'proxy' || raw === 'auto' ? raw : DEFAULT_FETCH_MODE;
-}
-
-/** 模块加载时从 localStorage 读初始 fetchMode */
-function initialFetchMode(): FetchModeValue {
-  return sanitizeFetchMode(lsGet(LS_FETCH_MODE_KEY, DEFAULT_FETCH_MODE));
-}
-
 /**
  * Worker 地址 → 代理模板。用户只填域名时自动补 ?url={{url}}；
  * 已含 {{url}}/{{raw}} 时原样保留。空值表示不启用。
@@ -68,7 +54,9 @@ export function normalizeWorkerProxyTemplate(raw: string): string {
 }
 
 function initialWorkerProxyTemplate(): string {
-  return normalizeWorkerProxyTemplate(lsGet(LS_WORKER_PROXY_KEY, ''));
+  // 区分「从未设置」与「用户主动清空」：无 key 时用内置默认；显式存空串则尊重用户选择
+  const raw = lsGet(LS_WORKER_PROXY_KEY, '__unset__');
+  return raw === '__unset__' ? DEFAULT_WORKER_PROXY_TEMPLATE : normalizeWorkerProxyTemplate(raw);
 }
 
 /** ReadConfig 深度合并兜底（历史 localStorage 可能缺新字段） */
@@ -135,12 +123,10 @@ function initialProxyList(): ProxyConfig[] {
 }
 
 /**
- * settingsStore 实际状态类型：冻结 SettingsState + 本次新增 fetchMode / Worker 代理。
+ * settingsStore 实际状态类型：冻结 SettingsState + Worker 代理扩展。
  * （store/types.ts 为冻结接口，新增字段在此局部扩展，保持原接口不动）
  */
 export type SettingsStateWithExtras = SettingsState & {
-  fetchMode: FetchModeValue;
-  setFetchMode: (mode: FetchModeValue) => void;
   workerProxyTemplate: string;
   setWorkerProxyTemplate: (raw: string) => void;
 };
@@ -149,7 +135,6 @@ export const useSettingsStore = create<SettingsStateWithExtras>()((set, get) => 
   read: initialReadConfig(),
   proxyList: initialProxyList(),
   customProxyTemplate: lsGet(LS_CUSTOM_PROXY_TEMPLATE_KEY, DEFAULT_CUSTOM_PROXY_TEMPLATE),
-  fetchMode: initialFetchMode(),
   workerProxyTemplate: initialWorkerProxyTemplate(),
 
   /** 阅读设置全字段 Setter（立即持久化） */
@@ -191,13 +176,6 @@ export const useSettingsStore = create<SettingsStateWithExtras>()((set, get) => 
     lsSetJSON(LS_PROXY_LIST_KEY, list);
   },
 
-  /** 抓取模式 Setter（立即持久化，风格与 setCustomProxyTemplate 一致） */
-  setFetchMode: (mode: FetchModeValue) => {
-    const next = sanitizeFetchMode(mode);
-    set({ fetchMode: next });
-    lsSet(LS_FETCH_MODE_KEY, next);
-  },
-
   /** Worker 代理模板 Setter（归一化后立即持久化；空值=不加入链） */
   setWorkerProxyTemplate: (raw) => {
     const next = normalizeWorkerProxyTemplate(raw);
@@ -222,9 +200,9 @@ export const useSettingsStore = create<SettingsStateWithExtras>()((set, get) => 
 
   resetProxies: () => {
     const list = DEFAULT_PROXY_LIST.map((p) => ({ ...p }));
-    set({ proxyList: list, customProxyTemplate: DEFAULT_CUSTOM_PROXY_TEMPLATE, workerProxyTemplate: '' });
+    set({ proxyList: list, customProxyTemplate: DEFAULT_CUSTOM_PROXY_TEMPLATE, workerProxyTemplate: DEFAULT_WORKER_PROXY_TEMPLATE });
     lsSetJSON(LS_PROXY_LIST_KEY, list);
     lsSet(LS_CUSTOM_PROXY_TEMPLATE_KEY, DEFAULT_CUSTOM_PROXY_TEMPLATE);
-    lsSet(LS_WORKER_PROXY_KEY, '');
+    lsSet(LS_WORKER_PROXY_KEY, DEFAULT_WORKER_PROXY_TEMPLATE);
   },
 }));

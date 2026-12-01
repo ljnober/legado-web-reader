@@ -30,6 +30,9 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
   ],
   page: async ({ sharedContext }, use) => {
     const page = await sharedContext.newPage();
+    // 内置默认 Worker（workers.nober.cn）在直连失败时会兜底出网；
+    // 共享用例链依赖本地 mock 站，统一就地 abort 该域名，保持测试密闭、不依赖真实外网。
+    await page.route(/workers\.nober\.cn/, (route) => void route.abort());
     await use(page);
     await page.close();
   },

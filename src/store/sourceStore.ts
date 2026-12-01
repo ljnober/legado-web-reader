@@ -17,6 +17,7 @@ import {
   readSourcesMeta,
 } from '@/db/sourcesRepo';
 import { decodeSourceList } from '@/store/persistedSourceList';
+import type { DecodeStats } from '@/store/persistedSourceList';
 
 /** 按 customOrder 升序排序副本 */
 function sorted(sources: BookSource[]): BookSource[] {
@@ -27,13 +28,16 @@ function sorted(sources: BookSource[]): BookSource[] {
 function importFromTextInternal(
   text: string,
   existing: BookSource[],
-): { results: SourceImportResult[]; sources: BookSource[] } {
-  const { sources: incoming, errors } = decodeSourceList(text);
+): { results: SourceImportResult[]; sources: BookSource[]; stats: DecodeStats; added: number; updated: number } {
+  const { sources: incoming, errors, stats } = decodeSourceList(text);
   if (incoming.length === 0) {
     const err = errors[0];
     return {
       results: [{ ok: false, error: err ?? { kind: 'parse', message: '未识别到任何书源' } }],
       sources: existing,
+      stats,
+      added: 0,
+      updated: 0,
     };
   }
   const { next, added, updated } = mergeSources(existing, incoming);
@@ -45,8 +49,11 @@ function importFromTextInternal(
   for (const e of errors) {
     results.push({ ok: false, error: e });
   }
-  logger.info(`importFromTextInternal: 新增 ${added} 更新 ${updated} 跳过 ${errors.length}`);
-  return { results, sources: clean };
+  logger.info(
+    `importFromTextInternal: 原始 ${stats.raw} → 有效 ${stats.valid}（去重 ${stats.duplicates} / 去空 ${stats.invalid}），` +
+      `新增 ${added} 更新 ${updated}`,
+  );
+  return { results, sources: clean, stats, added, updated };
 }
 
 /** fetchViaProxies 动态加载（包 A；失败返回 null，调用方报错） */
@@ -143,9 +150,16 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
           },
         ];
       }
-      const results = importFromTextInternal(res.text, get().sources);
-      set({ lastImportResult: summarize(results.results), importing: false });
-      return results.results;
+      const parsed = importFromTextInternal(res.text, await currentAllSources());
+      // 修复：URL 导入过去只回传结果、不写 store，弹窗显示成功但书源列表仍为空。
+      // 与文本/文件导入走同一条落库路径。
+      set({
+        sources: parsed.sources,
+        lastImportResult: summarize(parsed),
+        importing: false,
+      });
+      if (parsed.results.some((r) => r.ok)) void syncSources(parsed.sources);
+      return parsed.results;
     } catch (e) {
       set({ importing: false });
       return [{ ok: false, error: { kind: 'proxy', message: String(e), url } }];
@@ -156,10 +170,10 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
   importFromText: async (text: string) => {
     set({ importing: true });
     try {
-      const { results, sources } = importFromTextInternal(text, await currentAllSources());
-      set({ sources, lastImportResult: summarize(results), importing: false });
-      if (results.some((r) => r.ok)) void syncSources(sources);
-      return results;
+      const parsed = importFromTextInternal(text, await currentAllSources());
+      set({ sources: parsed.sources, lastImportResult: summarize(parsed), importing: false });
+      if (parsed.results.some((r) => r.ok)) void syncSources(parsed.sources);
+      return parsed.results;
     } catch (e) {
       set({ importing: false });
       return [{ ok: false, error: { kind: 'parse', message: String(e) } }];
@@ -171,10 +185,10 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
     set({ importing: true });
     try {
       const text = await file.text();
-      const { results, sources } = importFromTextInternal(text, await currentAllSources());
-      set({ sources, lastImportResult: summarize(results), importing: false });
-      if (results.some((r) => r.ok)) void syncSources(sources);
-      return results;
+      const parsed = importFromTextInternal(text, await currentAllSources());
+      set({ sources: parsed.sources, lastImportResult: summarize(parsed), importing: false });
+      if (parsed.results.some((r) => r.ok)) void syncSources(parsed.sources);
+      return parsed.results;
     } catch (e) {
       set({ importing: false });
       return [{ ok: false, error: { kind: 'parse', message: String(e), url: file.name } }];
@@ -217,13 +231,22 @@ export const useSourceStore = create<SourceState>()((set, get) => ({
   getSource: (bookSourceUrl) => get().sources.find((s) => s.bookSourceUrl === bookSourceUrl),
 }));
 
-/** 汇总导入统计（lastImportResult 用） */
-function summarize(results: SourceImportResult[]): { added: number; updated: number; failed: number } {
-  let okCount = 0;
+/** 汇总导入统计（lastImportResult 用）：真实新增/更新来自 mergeSources，去重/去空来自解码层 */
+function summarize(parsed: {
+  results: SourceImportResult[];
+  added: number;
+  updated: number;
+  stats: DecodeStats;
+}): NonNullable<SourceState['lastImportResult']> {
   let failed = 0;
-  for (const r of results) {
-    if (r.ok) okCount += 1;
-    else failed += 1;
-  }
-  return { added: okCount, updated: 0, failed };
+  for (const r of parsed.results) if (!r.ok) failed += 1;
+  return {
+    added: parsed.added,
+    updated: parsed.updated,
+    failed,
+    raw: parsed.stats.raw,
+    valid: parsed.stats.valid,
+    duplicates: parsed.stats.duplicates,
+    invalid: parsed.stats.invalid,
+  };
 }

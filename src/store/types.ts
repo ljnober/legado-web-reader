@@ -18,7 +18,16 @@ export interface SourceState {
   sources: BookSource[];
   /** 导入进行中 */
   importing: boolean;
-  lastImportResult: { added: number; updated: number; failed: number } | null;
+  lastImportResult: {
+    added: number;
+    updated: number;
+    failed: number;
+    /** 解码层统计：原始/有效/去重/去空，供 UI 如实展示 */
+    raw?: number;
+    valid?: number;
+    duplicates?: number;
+    invalid?: number;
+  } | null;
   /** 从 localStorage 恢复（App 启动时调一次） */
   hydrate: () => void;
   /** 持久化到 localStorage 并写入 state */
