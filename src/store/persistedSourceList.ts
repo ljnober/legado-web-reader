@@ -176,7 +176,7 @@ function normalizeSource(item: unknown): BookSource | null {
     content: (rawRule?.['content'] ?? o['ruleContent']) as BookSource['rule'] extends { content?: infer R } ? R : never,
   };
   // header 兼容：legado 常见字符串 "UA|Referer: xxx" / JSON 对象字符串 → headerMap
-  const headerMap = isStrMap(o['headerMap']) ? o['headerMap'] : parseHeaderString(o['header']);
+  const headerMap = pickHeaderMap(o['headerMap']) ?? parseHeaderString(o['header']);
   return {
     bookSourceUrl: url,
     bookSourceName: typeof o['bookSourceName'] === 'string' ? o['bookSourceName'] : url,
@@ -194,23 +194,40 @@ function normalizeSource(item: unknown): BookSource | null {
   };
 }
 
+/** HTTP 头名字必须是合法 token；解析时丢弃脏键，避免 fetch 抛 Invalid name */
+const HTTP_HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** 只保留字符串值 + 合法 header 名 */
+function pickHeaderMap(v: unknown): Record<string, string> | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val === 'string' && HTTP_HEADER_TOKEN.test(k)) out[k] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * legado header 字符串 → headerMap。
  * 形态1：JSON 对象字符串 '{"User-Agent":"..."}'；
+ * 形态1b：legado 常见单引号对象 "{'User-Agent': '...'}"（JSON.parse 失败 → JS 对象字面量求值）；
  * 形态2：legado 特有的 "KEY1: value1\nKEY2: value2" / "KEY1|value1" 简易格式。
+ * <js> 脚本形态无法同步求值，直接跳过，避免把脚本文本切成无效 header 名。
  */
 function parseHeaderString(v: unknown): Record<string, string> | undefined {
   if (typeof v !== 'string' || !v.trim()) return undefined;
   const t = v.trim();
+  if (/^<js>/i.test(t)) return undefined;
   if (t.startsWith('{')) {
     try {
-      const obj = JSON.parse(t) as unknown;
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        const entries = Object.entries(obj as Record<string, unknown>).filter(
-          (x): x is [string, string] => typeof x[1] === 'string',
-        );
-        return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-      }
+      const parsed = pickHeaderMap(JSON.parse(t) as unknown);
+      if (parsed) return parsed;
+    } catch {
+      /* 单引号对象等非 JSON 形态，继续尝试 JS 对象字面量 */
+    }
+    try {
+      const parsed = pickHeaderMap(new Function(`return (${t});`)() as unknown);
+      if (parsed) return parsed;
     } catch {
       /* 落到行解析 */
     }
@@ -221,14 +238,9 @@ function parseHeaderString(v: unknown): Record<string, string> | undefined {
     if (idx <= 0) continue;
     const k = line.slice(0, idx).trim();
     const val = line.slice(idx + 1).trim();
-    if (k) map[k] = val;
+    if (k && HTTP_HEADER_TOKEN.test(k)) map[k] = val;
   }
   return Object.keys(map).length > 0 ? map : undefined;
-}
-
-function isStrMap(v: unknown): v is Record<string, string> {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
-  return Object.values(v).every((x) => typeof x === 'string');
 }
 
 /** NaN customOrder 就地重排（追加在尾部，保证持久化数组不含 NaN） */

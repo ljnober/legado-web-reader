@@ -4,6 +4,7 @@
 // AbortController.signal 透传给包 A 实现外部取消；结果按源到达顺序聚合去重（bookKey）。
 
 import { create } from 'zustand';
+import { filterAndRankSources } from '@/net/corsRank';
 import { logger } from '@/types';
 import type { SearchBook } from '@/types';
 import type { SearchState } from '@/store/types';
@@ -20,6 +21,7 @@ interface SearchManagerModule {
       onSourceError?: (source: import('@/types').BookSource, error: string) => void;
       signal?: AbortSignal;
     },
+    onDone?: (summary: import('@/source/types').SearchSummary) => void,
   ) => void;
 }
 
@@ -38,89 +40,126 @@ async function loadSearchManager(): Promise<SearchManagerModule | null> {
   }
 }
 
-export const useSearchStore = create<SearchState>()((set, get) => ({
-  keyword: '',
-  results: [],
-  searching: [],
-  done: 0,
-  total: 0,
-  abort: null,
+export const useSearchStore = create<SearchState>()((set, get) => {
+  // 增量聚合：数千源的回调下，不再每次全量 map + Set 去重 + 数组复制
+  let seenKeys = new Set<string>();
+  let collected: SearchBook[] = [];
+  let remainingNames = new Set<string>();
+  let doneCount = 0;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** 开始搜索：聚合启用源 → searchBooks 流式回调填充 results */
-  startSearch: async (keyword) => {
-    const kw = keyword.trim();
-    if (!kw) return;
-    // 已有搜索进行中 → 先中止
-    get().stopSearch();
-
-    const sources = useSourceStore.getState().getEnabledSources();
-    if (sources.length === 0) {
-      set({ keyword: kw, results: [], searching: [], done: 0, total: 0, abort: null });
-      return;
+  const applyFlush = (): void => {
+    set({ results: [...collected], searching: [...remainingNames], done: doneCount });
+  };
+  /** 流式回调节流：80ms 合并一次 UI 更新（首条仍会尽快上屏） */
+  const scheduleFlush = (): void => {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      applyFlush();
+    }, 80);
+  };
+  const flushNow = (): void => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
     }
+    applyFlush();
+  };
 
-    const controller = new AbortController();
-    // 进度基线：total = 启用源数；searching 初始 = 全部源名
-    set({
-      keyword: kw,
-      results: [],
-      searching: sources.map((s) => s.bookSourceName),
-      done: 0,
-      total: sources.length,
-      abort: () => controller.abort(),
-    });
+  return {
+    keyword: '',
+    results: [],
+    searching: [],
+    done: 0,
+    total: 0,
+    abort: null,
 
-    const module_ = await loadSearchManager();
-    if (!module_) {
-      set({ searching: [], abort: null });
-      return;
-    }
-    if (controller.signal.aborted) return;
+    /** 开始搜索：聚合启用源 → searchBooks 流式回调填充 results */
+    startSearch: async (keyword) => {
+      const kw = keyword.trim();
+      if (!kw) return;
+      // 已有搜索进行中 → 先中止
+      get().stopSearch();
+      seenKeys = new Set();
+      collected = [];
+      doneCount = 0;
 
-    module_.searchBooks(
-      kw,
-      {
-        sources,
-        signal: controller.signal,
-        onSourceResult: (source, books) => {
-          // 流式去重合并（同 bookKey 保留先到者）
-          const cur = get();
-          const seen = new Set(cur.results.map((b) => b.bookKey));
-          const merged = [...cur.results];
-          for (const b of books) {
-            if (!seen.has(b.bookKey)) {
-              seen.add(b.bookKey);
-              merged.push(b);
+      const enabled = useSourceStore.getState().getEnabledSources();
+      // 只搜已知 CORS 可访问的源：避免几千个必失败源拖垮整轮搜索
+      const sources = filterAndRankSources(enabled);
+      if (sources.length === 0) {
+        set({ keyword: kw, results: [], searching: [], done: 0, total: 0, abort: null });
+        return;
+      }
+
+      const controller = new AbortController();
+      remainingNames = new Set(sources.map((s) => s.bookSourceName));
+      set({
+        keyword: kw,
+        results: [],
+        searching: [...remainingNames],
+        done: 0,
+        total: sources.length,
+        abort: () => controller.abort(),
+      });
+
+      const module_ = await loadSearchManager();
+      if (!module_) {
+        set({ searching: [], abort: null });
+        return;
+      }
+      if (controller.signal.aborted) return;
+
+      module_.searchBooks(
+        kw,
+        {
+          sources,
+          signal: controller.signal,
+          onSourceResult: (source, books) => {
+            // 同 bookKey 保留先到者；Set 常驻，避免随结果量增长反复重建
+            for (const b of books) {
+              if (!seenKeys.has(b.bookKey)) {
+                seenKeys.add(b.bookKey);
+                collected.push(b);
+              }
             }
-          }
-          set({
-            results: merged,
-            searching: cur.searching.filter((n) => n !== source.bookSourceName),
-            done: cur.done + 1,
-          });
+            doneCount += 1;
+            remainingNames.delete(source.bookSourceName);
+            scheduleFlush();
+          },
+          onSourceError: (source, _error) => {
+            doneCount += 1;
+            remainingNames.delete(source.bookSourceName);
+            scheduleFlush();
+          },
         },
-        onSourceError: (source, _error) => {
-          const cur = get();
-          set({
-            searching: cur.searching.filter((n) => n !== source.bookSourceName),
-            done: cur.done + 1,
-          });
+        () => {
+          flushNow();
+          set({ abort: null });
         },
-      },
-    );
-  },
+      );
+    },
 
-  /** 中止：调包 A 透传的 AbortSignal，并立即清空进度状态 */
-  stopSearch: () => {
-    const { abort } = get();
-    if (abort) {
-      abort();
-    }
-    set({ searching: [], abort: null });
-  },
+    /** 中止：调包 A 透传的 AbortSignal，并立即清空进度状态 */
+    stopSearch: () => {
+      const { abort } = get();
+      if (abort) abort();
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+        set({ results: [...collected] });
+      }
+      set({ searching: [], abort: null });
+    },
 
-  clearResults: () => {
-    get().stopSearch();
-    set({ keyword: '', results: [], done: 0, total: 0 });
-  },
-}));
+    clearResults: () => {
+      get().stopSearch();
+      seenKeys = new Set();
+      collected = [];
+      remainingNames = new Set();
+      doneCount = 0;
+      set({ keyword: '', results: [], done: 0, total: 0 });
+    },
+  };
+});

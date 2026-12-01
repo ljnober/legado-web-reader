@@ -26,9 +26,23 @@ export function parseJsonSafe(text: string): unknown {
   }
 }
 
+/** legado `{{$.path}}` 模板插值：把规则里的占位符替换成对应 JSONPath 值 */
+function interpolateRule(rule: string, data: unknown): string {
+  return String(rule ?? '').replace(/\{\{([\s\S]+?)\}\}/g, (_m, expr: string) => {
+    const path = expr.trim();
+    if (!path) return '';
+    return jsonPathQueryRaw(data, path).map(itemToString).join(',');
+  });
+}
+
 /** JSONPath 规则求值（analyzeRule 分派入口） */
 export function json(rule: string, ctx: { data: unknown }): { value: string; list: string[] } {
-  const raw = jsonPathQueryRaw(ctx.data, rule);
+  const expanded = interpolateRule(rule, ctx.data);
+  // 插值后已是纯文本（如 "{{$.a}},{{$.b}}"）→ 直接作为结果，避免误当 JSONPath
+  if (expanded !== rule && !/^\$/.test(expanded) && !/\$\[/.test(expanded)) {
+    return { value: expanded, list: [expanded] };
+  }
+  const raw = jsonPathQueryRaw(ctx.data, expanded);
   const list = raw.map(itemToString);
   return { value: list.length ? list[0] : '', list };
 }

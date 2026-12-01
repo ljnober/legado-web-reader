@@ -46,6 +46,10 @@ export interface JsSandboxContext {
   baseUrl: string;
   /** 上一步规则结果（legado 语义中的 result） */
   result: string;
+  /** 搜索关键字（@js: searchUrl 里的 key 变量） */
+  key?: string;
+  /** 搜索页码（@js: searchUrl 里的 page 变量） */
+  page?: number;
   /** 白名单网络方法：内部走 fetchViaProxies */
   fetch: (url: string) => Promise<string>;
 }

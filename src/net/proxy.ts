@@ -27,16 +27,16 @@ interface PublicProxyFile {
 /**
  * 内置兜底代理表（远程列表拉取失败时使用）。
  * 2026-12-01 复测（带 Origin 的浏览器式 GET）：
- *   - cors.lol 首次 200 + ACAO:*，但连续请求很快 429（限流严格，仅适合兜底）；
- *   - allorigins 522、corsproxy.io 401（要 key）、thingproxy/cors.sh/Jina 在本网络不可达；
- *   - 结论：公共代理仍只能兜底；保留全部条目，由熔断器自动跳过失效项。
- * 顺序即轮换顺序。真正的可用性以用户实测为准（代理设置页逐个 testProxy）。
+ *   - workers.nober.cn 200 + ACAO:*（实测可用，排第一）；
+ *   - cors.lol 429（限流严格，仅兜底）；allorigins/codetabs 在本网络超时；
+ *   - corsproxy.io 403（需 key）、thingproxy 已下线 → 从兜底表移除。
+ * 顺序即轮换顺序；失效项由熔断器自动跳过。真正的可用性以用户实测为准（代理设置页逐个 testProxy）。
  */
 export const FALLBACK_PUBLIC_PROXIES: { template: string; name: string }[] = [
+  { template: 'https://workers.nober.cn/?url={{url}}', name: 'Worker 代理' },
   { template: 'https://api.allorigins.win/raw?url={{url}}', name: 'AllOrigins(raw)' },
   { template: 'https://api.codetabs.com/v1/proxy?quest={{url}}', name: 'codetabs' },
   { template: 'https://api.cors.lol/?url={{url}}', name: 'cors.lol' },
-  { template: 'https://corsproxy.io/?url={{url}}', name: 'corsproxy.io(key)' },
 ];
 
 /** 组件 id 自增器（进程内唯一即可） */

@@ -1,5 +1,6 @@
 // ============ 搜索：buildSearchUrl / parseExploreUrl / exploreBooks / parseSearchBooks ============
 import { analyzeRule, resolveRelativeUrl, cssSelectNodes } from '@/engine';
+import { js } from '@/engine/js';
 import { jsonPathQueryRaw, parseJsonSafe } from '@/engine/json';
 import type { BookInfoInput } from '@/engine/types';
 import { fetchViaProxies } from '@/net/http';
@@ -11,14 +12,59 @@ export interface ParsedSearchUrl {
   method: 'GET' | 'POST';
   url: string;
   body?: string;
+  /** legado 规则尾部 `,{"method":"POST","headers":{...}}` 携带的请求头 */
+  headers?: Record<string, string>;
 }
 
-/** POST 语法检测："POST <url> <body>" */
+/** 规则尾部 `,{...}` 选项解析（JS 对象字面量，兼容单引号写法） */
+function parseUrlOptions(raw: string): { url: string; options?: Record<string, unknown> } {
+  const m = raw.match(/,\s*(\{[\s\S]*\})\s*$/);
+  if (!m) return { url: raw };
+  try {
+    const options = new Function(`return (${m[1]});`)() as Record<string, unknown>;
+    return options && typeof options === 'object' ? { url: raw.slice(0, m.index), options } : { url: raw };
+  } catch {
+    return { url: raw };
+  }
+}
+
+/** 规则选项里的 body 可能是字符串或对象 */
+function normalizeBody(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** 规则选项里的 headers 值统一转字符串 */
+function normalizeHeaders(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = String(v);
+  return out;
+}
+
+/** POST 语法检测："POST <url> <body>" 或 "url,{\"method\":\"POST\",...}" */
 function detectPost(raw: string): ParsedSearchUrl {
   const s = String(raw ?? '').trim();
   const m = s.match(/^POST\s+(\S+)\s*([\s\S]*)$/i);
-  if (m) return { method: 'POST', url: m[1], body: m[2].trim() };
-  return { method: 'GET', url: s };
+  if (m) {
+    const parsed = parseUrlOptions(m[1]);
+    const opts = parsed.options;
+    return {
+      method: 'POST',
+      url: parsed.url,
+      body: m[2].trim() || normalizeBody(opts?.body),
+      headers: normalizeHeaders(opts?.headers),
+    };
+  }
+  const parsed = parseUrlOptions(s);
+  const opts = parsed.options;
+  const method = typeof opts?.method === 'string' && opts.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
+  return {
+    method,
+    url: parsed.url,
+    body: method === 'POST' ? normalizeBody(opts?.body) : undefined,
+    headers: normalizeHeaders(opts?.headers),
+  };
 }
 
 /** {{page}} 参数（默认 1）；模板里含 {{page}} 段或 ",{{page}}" 段时替换 */
@@ -54,6 +100,40 @@ export function buildSearchUrlEx(
   }
   url = replacePagePlaceholders(url, searchPage);
   return { method: parsed.method, url, body };
+}
+
+/**
+ * @js: / <js> 搜索地址求值：先替换 {{key}}/{{page}}，再在 JS 沙箱执行，
+ * 取返回值中的首个 http(s) 地址（可能带 `,{...}` 选项）交给 detectPost。
+ * 普通地址直接走同步 buildSearchUrlEx，开销为零。
+ */
+export async function buildSearchUrlExAsync(
+  source: BookSource,
+  key: string,
+  page = 1,
+): Promise<ParsedSearchUrl> {
+  const raw = String(source.searchUrl ?? '').trim();
+  if (!/^(@js:|<js>)/i.test(raw)) return buildSearchUrlEx(source, key, page);
+
+  const searchPage = Math.max(1, Math.floor(page));
+  const script = raw
+    .replace(/\{\{key\}\}/g, encodeURIComponent(key))
+    .replace(/\{\{page\}\}/g, String(searchPage));
+  const out = await js(script, {
+    baseUrl: source.bookSourceUrl || '',
+    result: '',
+    key,
+    page: searchPage,
+    fetch: async (url) => {
+      const res = await fetchViaProxies(url, { noCache: true });
+      if (!res.ok) throw new Error(res.error?.message || 'sandbox fetch 失败');
+      return res.text;
+    },
+  });
+  const candidates = Array.isArray(out) ? out : [out];
+  const picked = candidates.find((v) => /^https?:\/\//i.test(String(v ?? '').trim()));
+  if (!picked) throw mkError('rule', '@js 搜索规则未返回有效 URL', { sourceUrl: source.bookSourceUrl });
+  return detectPost(String(picked).trim());
 }
 
 /**
@@ -101,6 +181,8 @@ export async function parseSearchBooks(
   parsedUrl: ParsedSearchUrl,
   baseUrl: string,
   timeoutMs: number,
+  signal?: AbortSignal,
+  deadlineAt?: number,
 ): Promise<SearchBook[]> {
   const rule = source.rule;
   const listRule = rule?.search?.bookList;
@@ -109,8 +191,10 @@ export async function parseSearchBooks(
   const res = await fetchViaProxies(parsedUrl.url, {
     method: parsedUrl.method,
     body: parsedUrl.body,
-    headers: source.headerMap,
+    headers: { ...(source.headerMap ?? {}), ...(parsedUrl.headers ?? {}) },
     timeoutMs,
+    signal,
+    deadlineAt,
   });
   if (!res.ok) {
     throw mkError('proxy', res.error?.message || '搜索页请求失败', { url: parsedUrl.url, sourceUrl: source.bookSourceUrl });

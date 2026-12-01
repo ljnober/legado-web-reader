@@ -56,9 +56,16 @@ async function rawFetchText(
   headers: Record<string, string> | undefined,
   body: string | undefined,
   timeoutMs: number,
+  externalSignal?: AbortSignal,
 ): Promise<{ status: number; text: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // 外部取消（用户点「停止」/离开搜索页）透传到真实 fetch，不再空等超时
+  const onAbort = (): void => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
   try {
     const init: RequestInit = { method, headers, signal: controller.signal, redirect: 'follow' };
     if (body !== undefined && method.toUpperCase() !== 'GET') init.body = body;
@@ -67,6 +74,7 @@ async function rawFetchText(
     return { status: res.status, text };
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -81,11 +89,12 @@ async function attemptOnce(
   headers: Record<string, string> | undefined,
   body: string | undefined,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ attempt: ProxyAttempt; status: number; text: string }> {
   const url = proxy ? expandProxyUrl(proxy, targetUrl) : targetUrl;
   const startedAt = Date.now();
   try {
-    const { status, text } = await rawFetchText(url, method, headers, body, timeoutMs);
+    const { status, text } = await rawFetchText(url, method, headers, body, timeoutMs, signal);
     const ms = Date.now() - startedAt;
     if (status >= 200 && status < 300) {
       markProxySuccess(proxy?.id || DIRECT_PROXY_ID);
@@ -137,6 +146,7 @@ export async function fetchViaProxy(
     options?.headers,
     options?.body,
     timeoutMs,
+    options?.signal,
   );
   netDebug(`[fetchViaProxy] ${method} ${url} → ${status} (${attempt.ms}ms)`);
   if (attempt.ok) {
@@ -194,6 +204,12 @@ export async function fetchViaProxies(
   let timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const noCache = options?.noCache ?? false;
   const key = cacheKeyOf(url, method, options?.body);
+  const signal = options?.signal;
+  // 多次代理尝试共享一个总截止时间：避免 8 次重试各自独立 12s 把单源拖到 96s
+  const deadlineAt = options?.deadlineAt ?? Date.now() + timeoutMs;
+  if (signal?.aborted) {
+    return { ok: false, status: 0, text: '', via: null, attempts: [], error: mkProxyError('搜索已取消', url) };
+  }
 
   // 1. 进程内缓存（noCache 跳过）
   if (!noCache) {
@@ -223,13 +239,20 @@ export async function fetchViaProxies(
   let lastErrText = '';
 
   for (const proxy of candidates) {
+    if (signal?.aborted) break;
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      netDebug(`[fetchViaProxies] 整源预算耗尽，停止轮换 ${url}`);
+      break;
+    }
     const { attempt, status, text } = await attemptOnce(
       url,
       proxy,
       method,
       options?.headers,
       options?.body,
-      timeoutMs,
+      Math.min(timeoutMs, remaining),
+      signal,
     );
     attempts.push(attempt);
     netDebug(

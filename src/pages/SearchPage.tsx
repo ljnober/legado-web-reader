@@ -1,7 +1,8 @@
 // ============ 搜索页：关键字 → searchStore.startSearch 多源并发 → 结果流式上屏 ============
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Box, Button, LinearProgress, List, Typography } from '@mui/material';
+import { countCorsAllowedSources } from '@/net/corsRank';
 import { useSearchStore, useSourceStore } from '@/store';
 import { ROUTES } from '@/router';
 import EmptyState from '@/components/EmptyState';
@@ -19,7 +20,7 @@ export default function SearchPage() {
   const startSearch = useSearchStore((s) => s.startSearch);
   const stopSearch = useSearchStore((s) => s.stopSearch);
   const clearResults = useSearchStore((s) => s.clearResults);
-  const enabledCount = useSourceStore((s) => s.sources.filter((x) => x.enabled).length);
+  const enabledCount = useSourceStore((s) => countCorsAllowedSources(s.sources));
 
   const [input, setInput] = useState(keyword);
 
@@ -38,14 +39,20 @@ export default function SearchPage() {
     void startSearch(kw);
   };
 
-  const cards: BookCardData[] = results.map((b) => ({
-    bookKey: b.bookKey,
-    name: b.name,
-    author: b.author,
-    coverUrl: b.coverUrl || undefined,
-    subtitle: `${b.kind || '未知分类'} · 最新：${b.latestChapter || '无'}`,
-    onClick: () => navigate(ROUTES.detail(b.bookKey)),
-  }));
+  // 结果只读前 200 条：数千源同时上屏时 DOM 会拖垮主线程；进度变化不再重建卡片
+  const visibleResults = useMemo(() => results.slice(0, 200), [results]);
+  const cards: BookCardData[] = useMemo(
+    () =>
+      visibleResults.map((b) => ({
+        bookKey: b.bookKey,
+        name: b.name,
+        author: b.author,
+        coverUrl: b.coverUrl || undefined,
+        subtitle: `${b.kind || '未知分类'} · 最新：${b.latestChapter || '无'}`,
+        onClick: () => navigate(ROUTES.detail(b.bookKey)),
+      })),
+    [visibleResults, navigate],
+  );
 
   return (
     <Box>
@@ -55,7 +62,10 @@ export default function SearchPage() {
         <Box sx={{ px: 2, py: 1 }}>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
             <Typography variant="caption" color="text.secondary">
-              已完成 {done}/{total} 个源{searching.length > 0 ? `，正在搜索：${searching.join('、')}` : ''}
+              已完成 {done}/{total} 个源
+              {searching.length > 0
+                ? `，正在搜索：${searching.slice(0, 5).join('、')}${searching.length > 5 ? ` 等 ${searching.length} 个源` : ''}`
+                : ''}
             </Typography>
             {searching.length > 0 && (
               <Button size="small" onClick={stopSearch}>
@@ -87,6 +97,11 @@ export default function SearchPage() {
         />
       )}
 
+      {results.length > 200 && (
+        <Typography variant="caption" color="text.secondary" sx={{ px: 2 }}>
+          共找到 {results.length} 条，仅显示前 200 条（可缩小关键字）
+        </Typography>
+      )}
       {cards.length > 0 && (
         <List sx={{ px: 1.5, pt: 1 }} disablePadding>
           {cards.map((c) => (

@@ -30,12 +30,16 @@ export const BUILTIN_PROXY_TEMPLATES: { template: string; name: string }[] = [
   { template: 'https://thingproxy.freeboard.io/fetch/{{raw}}', name: 'thingproxy' },
 ];
 
-/** 代理默认值（新装用户开箱即用：5 个内置代理 enabled + 1 个自定义模板） */
+/**
+ * 代理默认值（新装用户开箱即用）。
+ * 2026-12-01 实测：corsproxy.io 需 key（403）、thingproxy 已下线 → 默认关闭，
+ * 仍在设置页保留条目供用户自行填写可用模板；可用代理由 Worker 优先兜底。
+ */
 export const DEFAULT_PROXY_LIST: ProxyConfig[] = BUILTIN_PROXY_TEMPLATES.map((p, i) => ({
   id: `builtin-${i + 1}`,
   kind: 'public' as ProxyKind,
   urlTemplate: p.template,
-  enabled: true,
+  enabled: !['corsproxy.io', 'thingproxy'].includes(p.name),
   name: p.name,
 }));
 
@@ -184,8 +188,8 @@ export const useSettingsStore = create<SettingsStateWithExtras>()((set, get) => 
   },
 
   /**
-   * 组装当前代理链：内置公共代理在前（enabled，customOrder 即数组序），
-   * 自定义代理在后，Worker 纯转发代理最后 —— 包 A fetchViaProxies 按此顺序轮换重试。
+   * 组装当前代理链：Worker 纯转发代理（实测可用）优先，其后是启用的公共代理与自定义代理。
+   * 直连仍由 fetchViaProxies 固定排在整条链最前 —— 只有直连失败才进入代理链。
    */
   getProxyChain: () => {
     const { proxyList, workerProxyTemplate } = get();
@@ -195,7 +199,7 @@ export const useSettingsStore = create<SettingsStateWithExtras>()((set, get) => 
     const worker: ProxyConfig[] = workerProxyTemplate
       ? [{ id: 'worker-1', kind: 'custom', urlTemplate: workerProxyTemplate, enabled: true, name: 'Worker 代理' }]
       : [];
-    return [...pub, ...custom, ...worker];
+    return [...worker, ...pub, ...custom];
   },
 
   resetProxies: () => {

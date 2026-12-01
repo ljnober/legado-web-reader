@@ -1,5 +1,6 @@
 // ============ 多源并发搜索调度器（p-limit 6 + AbortController + 流式回调） ============
-import { buildSearchUrlEx, parseSearchBooks } from '@/source/search';
+import { isCorsAllowedUrl } from '@/net/corsRank';
+import { buildSearchUrlExAsync, parseSearchBooks } from '@/source/search';
 import type { SearchOptions, SearchSummary } from '@/source/types';
 import type { BookSource, SearchBook } from '@/types';
 import { logger, toAppError } from '@/types';
@@ -17,11 +18,16 @@ async function searchOneSource(
   source: BookSource,
   keyword: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<SearchBook[]> {
-  if (!source.enabled) return [];
-  const parsedUrl = buildSearchUrlEx(source, keyword, 1);
-  if (!parsedUrl.url) return [];
-  return parseSearchBooks(source, parsedUrl, parsedUrl.url, timeoutMs);
+  if (!source.enabled || signal?.aborted) return [];
+  const parsedUrl = await buildSearchUrlExAsync(source, keyword, 1);
+  // @js 规则求值失败或返回非 http(s) 地址时快速失败，不空转代理链
+  if (!parsedUrl.url || !/^https?:\/\//i.test(parsedUrl.url)) return [];
+  // @js 求出的地址也要过一遍 CORS 白名单（本地 mock 站豁免）
+  if (!isCorsAllowedUrl(parsedUrl.url)) return [];
+  // 每个源从开始执行起获得完整预算，多次代理重试共享该截止时间
+  return parseSearchBooks(source, parsedUrl, parsedUrl.url, timeoutMs, signal, Date.now() + timeoutMs);
 }
 
 /**
@@ -84,7 +90,7 @@ export function searchBooks(
       cursor += 1;
       const source = sources[idx];
       try {
-        const books = await searchOneSource(source, keyword, timeoutMs);
+        const books = await searchOneSource(source, keyword, timeoutMs, signal);
         if (signal?.aborted) return;
         allBooks.push(...books);
         onSourceResult?.(source, books);

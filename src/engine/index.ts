@@ -121,6 +121,35 @@ function stripRegexPost(rule: string): string {
   return s.trim();
 }
 
+/** 按分隔符拆分规则，忽略引号与括号内的分隔符（|| 兜底、&& 拼接） */
+function splitTopLevel(rule: string, sep: string): string[] {
+  const s = String(rule ?? '');
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === quote && s[i - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      continue;
+    }
+    if (c === '(' || c === '[' || c === '{') depth += 1;
+    else if (c === ')' || c === ']' || c === '}') depth -= 1;
+    else if (depth === 0 && s.startsWith(sep, i)) {
+      out.push(s.slice(start, i).trim());
+      start = i + sep.length;
+      i += sep.length - 1;
+    }
+  }
+  out.push(s.slice(start).trim());
+  return out.filter(Boolean);
+}
+
 /** 按 ctx.textProcessing 后处理文本（'text' 去标签 / 'html' 保留 innerHTML / 'all' 原样） */
 function postProcessText(s: string, ctx: AnalyzeContext): string {
   const mode = ctx.textProcessing || 'text';
@@ -140,9 +169,35 @@ export async function analyzeRule(rule: string, ctx: AnalyzeContext): Promise<An
   const originalRule = String(rule ?? '').trim();
   if (!originalRule) return { value: '', list: [] };
 
+  const compositeBody = stripRegexPost(originalRule);
+  // `a||b`：依次尝试，取第一个非空结果
+  const orParts = splitTopLevel(compositeBody, '||');
+  if (orParts.length > 1) {
+    for (const part of orParts) {
+      const r = await analyzeRule(part, ctx);
+      if (r.value) return r;
+    }
+    return { value: '', list: [] };
+  }
+  // `a&&b`：两段结果拼接（JSONPath 与 JSOUP 都常见）
+  const andParts = splitTopLevel(compositeBody, '&&');
+  if (andParts.length > 1) {
+    const parts = await Promise.all(andParts.map((p) => analyzeRule(p, ctx)));
+    const value = parts.map((p) => p.value).join('');
+    const list = parts.flatMap((p) => p.list);
+    return { value, list };
+  }
+
   const prefixed = matchPrefix(originalRule);
   const kind: RuleKind = prefixed ? prefixed.kind : detectRuleKind(originalRule, ctx);
-  const body = prefixed ? prefixed.body : stripRegexPost(originalRule);
+  let body = prefixed ? prefixed.body : stripRegexPost(originalRule);
+  // `class.a@href@js:...`：先按 CSS/JSONPath 取到 result，再交给 JS 后处理
+  let jsSuffix = '';
+  const jsAt = body.indexOf('@js:');
+  if (jsAt > 0) {
+    jsSuffix = body.slice(jsAt + 4).trim();
+    body = body.slice(0, jsAt).trim();
+  }
 
   let out: { value: string; list: string[] };
   switch (kind) {
@@ -178,6 +233,14 @@ export async function analyzeRule(rule: string, ctx: AnalyzeContext): Promise<An
     }
     default:
       throw mkError('rule', `未知规则类型: ${originalRule}`);
+  }
+
+  if (jsSuffix) {
+    const runJs = async (v: string): Promise<string> => {
+      const r = await js(`@js:${jsSuffix}`, { baseUrl: ctx.baseUrl, result: v, fetch: sandboxFetchAdapter });
+      return Array.isArray(r) ? r[0] || '' : String(r || '');
+    };
+    out = { value: await runJs(out.value), list: await Promise.all(out.list.map(runJs)) };
   }
 
   // 通用正则后处理（仅 value；列表条目逐个处理）
