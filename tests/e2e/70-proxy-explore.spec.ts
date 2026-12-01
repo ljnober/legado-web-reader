@@ -1,6 +1,7 @@
-// ============ 用例 11/12：代理设置页 + 发现页空态 ============
+// ============ 用例 11/12/13：代理设置页 + 发现页空态 + Worker 代理配置 ============
 // 11. 代理页：列表渲染、逐条测试按钮有响应（ok/失败 detail 都算 UI 正常）、自定义模板保存后 reload 保持
 // 12. 发现页：无 enabledExplore 源时显示空态引导（不报错）
+// 13. Worker 代理：域名自动补 ?url={{url}}、reload 保持、恢复默认清除
 // （共享 context 中 Mock测试源已导入但未开启 enabledExplore → 发现页空态）
 
 import { expect, test } from './fixtures/base';
@@ -73,6 +74,33 @@ test('发现页：无 enabledExplore 源时显示空态引导（不报错）', a
 
   // 不报错
   expect(errors, `发现页不应有 console error：\n${errors.join('\n')}`).toEqual([]);
+
+  collector.dump(testInfo);
+});
+
+test('Worker 代理：保存地址后进入代理链并在 reload 后保持，恢复默认可清除', async ({ page }, testInfo) => {
+  const collector = new ConsoleCollector();
+  collector.attach(page);
+
+  await gotoHash(page, 'proxies');
+  await expect(page.getByText('Cloudflare Worker 转发代理（可选）')).toBeVisible();
+
+  const workerInput = page.getByPlaceholder('https://xxx.workers.dev/?url={{url}}');
+  await workerInput.fill('https://worker.example.com');
+  await page.getByRole('button', { name: '保存 Worker' }).click();
+
+  // 只填域名 → 自动补 ?url={{url}} 并写入 LS
+  const stored = await page.evaluate(() => localStorage.getItem('lw:workerProxyTemplate'));
+  expect(stored).toBe('https://worker.example.com?url={{url}}');
+
+  await page.reload();
+  await expect(page.getByPlaceholder('https://xxx.workers.dev/?url={{url}}'))
+    .toHaveValue('https://worker.example.com?url={{url}}', { timeout: 15_000 });
+
+  // 恢复默认同时清空 Worker 代理
+  await page.getByRole('button', { name: '恢复默认' }).first().click();
+  const cleared = await page.evaluate(() => localStorage.getItem('lw:workerProxyTemplate'));
+  expect(cleared).toBe('');
 
   collector.dump(testInfo);
 });

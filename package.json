@@ -10,7 +10,9 @@
     "build:gh-pages": "tsc -b && vite build --base /legado-web-reader/",
     "preview": "vite preview",
     "typecheck": "tsc -b --force",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "dev:worker": "npx wrangler dev --config worker/wrangler.toml",
+    "deploy:worker": "npx wrangler deploy --config worker/wrangler.toml"
   },
   "dependencies": {
     "@emotion/react": "^11.11.4",

@@ -1,0 +1,9 @@
+name = "legado-web-reader-proxy"
+main = "index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+# Optional: comma-separated hostnames allowed through the forwarder.
+# Leave unset for personal use only; set it before sharing the URL.
+# ALLOWED_HOSTS = "example.com,foo.com"

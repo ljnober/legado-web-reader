@@ -24,7 +24,7 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material';
-import { ArrowBack, Extension, Refresh, Speed } from '@mui/icons-material';
+import { ArrowBack, CloudQueue, Extension, Refresh, Speed } from '@mui/icons-material';
 import { useSettingsStore } from '@/store';
 import { toAppError, type ProxyConfig } from '@/types';
 import ErrorState from '@/components/ErrorState';
@@ -66,6 +66,8 @@ export default function ProxySettingsPage() {
   const setFetchMode = useSettingsStore((s) => s.setFetchMode);
   const resetProxies = useSettingsStore((s) => s.resetProxies);
   const getProxyChain = useSettingsStore((s) => s.getProxyChain);
+  const workerProxyTemplate = useSettingsStore((s) => s.workerProxyTemplate);
+  const setWorkerProxyTemplate = useSettingsStore((s) => s.setWorkerProxyTemplate);
 
   const [tpl, setTpl] = useState(customProxyTemplate);
   const [testing, setTesting] = useState<string | null>(null);
@@ -73,6 +75,9 @@ export default function ProxySettingsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<ExtensionProbeResult | null>(null);
+  const [workerTpl, setWorkerTpl] = useState(workerProxyTemplate);
+  const [workerError, setWorkerError] = useState<string | null>(null);
+  const [workerTest, setWorkerTest] = useState<string | null>(null);
 
   const runTest = async (proxy: ProxyConfig): Promise<void> => {
     setTesting(proxy.id);
@@ -121,6 +126,42 @@ export default function ProxySettingsPage() {
     }
   };
 
+  /** 保存 Worker 转发地址；只填域名时自动补 ?url={{url}} */
+  const saveWorker = (): void => {
+    const raw = workerTpl.trim();
+    if (raw && !/^https?:\/\//i.test(raw) && !raw.includes('{{url}}') && !raw.includes('{{raw}}')) {
+      setWorkerError('请填写 http(s) 地址，或含 {{url}} 的模板');
+      return;
+    }
+    setWorkerProxyTemplate(raw);
+    setWorkerError(null);
+    setWorkerTest(null);
+  };
+
+  /** 用固定公开 URL 验证 Worker 的 CORS 转发是否生效 */
+  const testWorker = async (): Promise<void> => {
+    const tpl = useSettingsStore.getState().workerProxyTemplate;
+    if (!tpl) {
+      setWorkerTest('请先保存 Worker 地址');
+      return;
+    }
+    setWorkerTest('测试中…');
+    const probe = 'https://example.com';
+    const url = tpl
+      .replace(/\{\{url\}\}/g, encodeURIComponent(probe))
+      .replace(/\{\{raw\}\}/g, probe);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      setWorkerTest(res.ok ? `✓ HTTP ${res.status}` : `✗ HTTP ${res.status}`);
+    } catch (e) {
+      setWorkerTest(`✗ ${toAppError(e, 'proxy').message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   return (
     <Box>
       <AppBar
@@ -144,6 +185,9 @@ export default function ProxySettingsPage() {
               onClick={() => {
                 resetProxies();
                 setTpl(DEFAULT_CUSTOM_PROXY_TEMPLATE);
+                setWorkerTpl('');
+                setWorkerError(null);
+                setWorkerTest(null);
               }}
             >
               <Refresh />
@@ -221,6 +265,50 @@ export default function ProxySettingsPage() {
                 ))}
               </Select>
             </FormControl>
+          </CardContent>
+        </Card>
+
+        <Card variant="outlined" sx={{ mb: 3 }}>
+          <CardContent>
+            <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+              <CloudQueue fontSize="small" />
+              <Typography variant="subtitle2" fontWeight={700}>
+                Cloudflare Worker 转发代理（可选）
+              </Typography>
+            </Stack>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+              部署 worker/ 目录后填入 workers.dev 地址。Worker 只做转发、不缓存、不解析正文；留空则不加入代理链。
+              代理链顺序：公共代理 → 自定义代理 → Worker。
+            </Typography>
+            <TextField
+              fullWidth
+              size="small"
+              value={workerTpl}
+              onChange={(e) => setWorkerTpl(e.target.value)}
+              placeholder="https://xxx.workers.dev/?url={{url}}"
+              helperText="可只填域名，自动补 ?url={{url}}；支持 {{url}} / {{raw}}"
+            />
+            {workerError && (
+              <Typography variant="caption" color="error.main" sx={{ display: 'block', mt: 0.5 }}>
+                {workerError}
+              </Typography>
+            )}
+            {workerTest && (
+              <Typography
+                variant="caption"
+                sx={{ display: 'block', mt: 0.5, color: workerTest.startsWith('✓') ? 'success.main' : 'error.main' }}
+              >
+                {workerTest}
+              </Typography>
+            )}
+            <Box sx={{ display: 'flex', gap: 1, mt: 1.5 }}>
+              <Button variant="contained" size="small" onClick={saveWorker}>
+                保存 Worker
+              </Button>
+              <Button variant="outlined" size="small" onClick={() => void testWorker()}>
+                测试转发
+              </Button>
+            </Box>
           </CardContent>
         </Card>
 

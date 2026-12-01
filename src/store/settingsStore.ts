@@ -18,16 +18,19 @@ export const LS_PROXY_LIST_KEY = 'proxyList';
 export const LS_CUSTOM_PROXY_TEMPLATE_KEY = 'customProxyTemplate';
 /** 抓取模式（auto=探测到扩展豁免才直连 / direct=直连优先 / proxy=仅代理） */
 export const LS_FETCH_MODE_KEY = 'fetchMode';
+/** Cloudflare Worker 纯转发代理模板（留空则不加入代理链） */
+export const LS_WORKER_PROXY_KEY = 'workerProxyTemplate';
 
 /** 内置公共代理兜底表（与包 A net/proxy.ts FALLBACK_PUBLIC_PROXIES 同源；此处仅做展示默认值） */
 export const BUILTIN_PROXY_TEMPLATES: { template: string; name: string }[] = [
   { template: 'https://corsproxy.io/?{{url}}', name: 'corsproxy.io' },
   { template: 'https://api.allorigins.win/raw?url={{url}}', name: 'allorigins' },
+  { template: 'https://api.cors.lol/?url={{url}}', name: 'cors.lol' },
   { template: 'https://api.codetabs.com/v1/proxy?quest={{url}}', name: 'codetabs' },
   { template: 'https://thingproxy.freeboard.io/fetch/{{raw}}', name: 'thingproxy' },
 ];
 
-/** 代理默认值（新装用户开箱即用：4 个内置代理 enabled + 1 个自定义模板） */
+/** 代理默认值（新装用户开箱即用：5 个内置代理 enabled + 1 个自定义模板） */
 export const DEFAULT_PROXY_LIST: ProxyConfig[] = BUILTIN_PROXY_TEMPLATES.map((p, i) => ({
   id: `builtin-${i + 1}`,
   kind: 'public' as ProxyKind,
@@ -50,6 +53,22 @@ function sanitizeFetchMode(raw: unknown): FetchModeValue {
 /** 模块加载时从 localStorage 读初始 fetchMode */
 function initialFetchMode(): FetchModeValue {
   return sanitizeFetchMode(lsGet(LS_FETCH_MODE_KEY, DEFAULT_FETCH_MODE));
+}
+
+/**
+ * Worker 地址 → 代理模板。用户只填域名时自动补 ?url={{url}}；
+ * 已含 {{url}}/{{raw}} 时原样保留。空值表示不启用。
+ */
+export function normalizeWorkerProxyTemplate(raw: string): string {
+  const t = String(raw ?? '').trim();
+  if (!t) return '';
+  if (t.includes('{{url}}') || t.includes('{{raw}}')) return t;
+  const sep = t.includes('?') ? (t.endsWith('?') || t.endsWith('&') ? '' : '&') : '?';
+  return `${t}${sep}url={{url}}`;
+}
+
+function initialWorkerProxyTemplate(): string {
+  return normalizeWorkerProxyTemplate(lsGet(LS_WORKER_PROXY_KEY, ''));
 }
 
 /** ReadConfig 深度合并兜底（历史 localStorage 可能缺新字段） */
@@ -116,19 +135,22 @@ function initialProxyList(): ProxyConfig[] {
 }
 
 /**
- * settingsStore 实际状态类型：冻结 SettingsState + 本次新增 fetchMode。
+ * settingsStore 实际状态类型：冻结 SettingsState + 本次新增 fetchMode / Worker 代理。
  * （store/types.ts 为冻结接口，新增字段在此局部扩展，保持原接口不动）
  */
-export type SettingsStateWithFetchMode = SettingsState & {
+export type SettingsStateWithExtras = SettingsState & {
   fetchMode: FetchModeValue;
   setFetchMode: (mode: FetchModeValue) => void;
+  workerProxyTemplate: string;
+  setWorkerProxyTemplate: (raw: string) => void;
 };
 
-export const useSettingsStore = create<SettingsStateWithFetchMode>()((set, get) => ({
+export const useSettingsStore = create<SettingsStateWithExtras>()((set, get) => ({
   read: initialReadConfig(),
   proxyList: initialProxyList(),
   customProxyTemplate: lsGet(LS_CUSTOM_PROXY_TEMPLATE_KEY, DEFAULT_CUSTOM_PROXY_TEMPLATE),
   fetchMode: initialFetchMode(),
+  workerProxyTemplate: initialWorkerProxyTemplate(),
 
   /** 阅读设置全字段 Setter（立即持久化） */
   setRead: (patch) => {
@@ -176,22 +198,33 @@ export const useSettingsStore = create<SettingsStateWithFetchMode>()((set, get) 
     lsSet(LS_FETCH_MODE_KEY, next);
   },
 
+  /** Worker 代理模板 Setter（归一化后立即持久化；空值=不加入链） */
+  setWorkerProxyTemplate: (raw) => {
+    const next = normalizeWorkerProxyTemplate(raw);
+    set({ workerProxyTemplate: next });
+    lsSet(LS_WORKER_PROXY_KEY, next);
+  },
+
   /**
    * 组装当前代理链：内置公共代理在前（enabled，customOrder 即数组序），
-   * 自定义代理在后 —— 包 A fetchViaProxies 按此顺序轮换重试。
+   * 自定义代理在后，Worker 纯转发代理最后 —— 包 A fetchViaProxies 按此顺序轮换重试。
    */
   getProxyChain: () => {
-    const { proxyList } = get();
+    const { proxyList, workerProxyTemplate } = get();
     const enabled = proxyList.filter((p) => p.enabled);
     const pub = enabled.filter((p) => p.kind === 'public');
     const custom = enabled.filter((p) => p.kind === 'custom');
-    return [...pub, ...custom];
+    const worker: ProxyConfig[] = workerProxyTemplate
+      ? [{ id: 'worker-1', kind: 'custom', urlTemplate: workerProxyTemplate, enabled: true, name: 'Worker 代理' }]
+      : [];
+    return [...pub, ...custom, ...worker];
   },
 
   resetProxies: () => {
     const list = DEFAULT_PROXY_LIST.map((p) => ({ ...p }));
-    set({ proxyList: list, customProxyTemplate: DEFAULT_CUSTOM_PROXY_TEMPLATE });
+    set({ proxyList: list, customProxyTemplate: DEFAULT_CUSTOM_PROXY_TEMPLATE, workerProxyTemplate: '' });
     lsSetJSON(LS_PROXY_LIST_KEY, list);
     lsSet(LS_CUSTOM_PROXY_TEMPLATE_KEY, DEFAULT_CUSTOM_PROXY_TEMPLATE);
+    lsSet(LS_WORKER_PROXY_KEY, '');
   },
 }));

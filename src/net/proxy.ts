@@ -26,10 +26,10 @@ interface PublicProxyFile {
 
 /**
  * 内置兜底代理表（远程列表拉取失败时使用）。
- * 2025-11 实测（Node 22 直连探测）：
- *   - corsproxy.io 现要求 API key（免费档 401）；
- *   - allorigins/codetabs 在受限网络下超时/fetch failed；
- *   - 保留仍可能可用的通道，浏览器环境下部分代理因带 Origin 头可用性会更好。
+ * 2026-12-01 复测（带 Origin 的浏览器式 GET）：
+ *   - cors.lol 首次 200 + ACAO:*，但连续请求很快 429（限流严格，仅适合兜底）；
+ *   - allorigins 522、corsproxy.io 401（要 key）、thingproxy/cors.sh/Jina 在本网络不可达；
+ *   - 结论：公共代理仍只能兜底；保留全部条目，由熔断器自动跳过失效项。
  * 顺序即轮换顺序。真正的可用性以用户实测为准（代理设置页逐个 testProxy）。
  */
 export const FALLBACK_PUBLIC_PROXIES: { template: string; name: string }[] = [
